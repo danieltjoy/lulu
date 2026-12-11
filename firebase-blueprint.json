@@ -1,0 +1,278 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated parent account preferences and timezone",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "createdAt", "updatedAt"]
+    },
+    "Lead": {
+      "title": "Lead",
+      "description": "User lead info and quiz answers",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "motherName": { "type": "string", "maxLength": 100 },
+        "toddlerName": { "type": "string", "maxLength": 100 },
+        "gender": { "type": "string", "maxLength": 50 },
+        "email": { "type": "string", "maxLength": 200 },
+        "whatsapp": { "type": "string", "maxLength": 50 },
+        "age": { "type": "string", "maxLength": 10 },
+        "wakeTime": { "type": "string", "maxLength": 10 },
+        "bedtime": { "type": "string", "maxLength": 10 },
+        "naps": { "type": "string", "maxLength": 10 },
+        "napStart": { "type": "string", "maxLength": 10 },
+        "napEnd": { "type": "string", "maxLength": 10 },
+        "nightWakings": { "type": "string", "maxLength": 10 },
+        "wakeDuration": { "type": "string", "maxLength": 50 },
+        "resettleMethod": { "type": "string", "maxLength": 300 },
+        "problem": { "type": "string", "maxLength": 1000 },
+        "emotionalState": { "type": "string", "maxLength": 200 },
+        "parentStyle": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "Plan": {
+      "title": "Plan",
+      "description": "Generated baseline or adaptive sleep plan",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "maxLength": 100000 },
+        "toddlerName": { "type": "string", "maxLength": 100 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "assessmentId": { "type": "string", "maxLength": 128 },
+        "planVersion": { "type": "number" },
+        "parentPlanId": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "enum": ["baseline", "adaptive_checkin"], "maxLength": 32 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["content", "createdAt"]
+    },
+    "ChildProfile": {
+      "title": "ChildProfile",
+      "description": "Authenticated parent's Living Sleep Profile for a toddler",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "motherName": { "type": "string", "maxLength": 100 },
+        "toddlerName": { "type": "string", "maxLength": 100 },
+        "dateOfBirth": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "ageMonths": { "type": "number" },
+        "gender": { "type": "string", "enum": ["boy", "girl", "neutral"], "maxLength": 50 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "archived"], "maxLength": 20 },
+        "baselineWakeTime": { "type": "string", "maxLength": 10 },
+        "baselineBedtime": { "type": "string", "maxLength": 10 },
+        "baselineNaps": { "type": "number" },
+        "napSchedule": { "type": "string", "maxLength": 120 },
+        "typicalNapDurationMinutes": { "type": "number" },
+        "approxTotalDailySleepHours": { "type": "number" },
+        "nightWakingFrequency": { "type": "string", "maxLength": 100 },
+        "typicalNightWakingDuration": { "type": "string", "maxLength": 100 },
+        "fallingAsleepMethod": { "type": "string", "maxLength": 200 },
+        "nightResettleMethod": { "type": "string", "maxLength": 200 },
+        "sleepEnvironment": { "type": "string", "maxLength": 300 },
+        "preferredStyle": { "type": "string", "maxLength": 200 },
+        "primaryChallenge": { "type": "string", "maxLength": 1000 },
+        "latestPlanId": { "type": "string", "maxLength": 128 },
+        "currentSleepScore": { "type": "number" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "toddlerName", "ageMonths", "gender", "createdAt", "updatedAt"]
+    },
+    "SleepLog": {
+      "title": "SleepLog",
+      "description": "Daily toddler sleep record under a ChildProfile",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "bedtime": { "type": "string", "maxLength": 10 },
+        "fellAsleepTime": { "type": "string", "maxLength": 10 },
+        "wakeTime": { "type": "string", "maxLength": 10 },
+        "nightWakingsCount": { "type": "number" },
+        "nightWakingDurationMinutes": { "type": "number" },
+        "neededParentAssistance": { "type": "string", "enum": ["yes", "no", "unsure"], "maxLength": 16 },
+        "napCount": { "type": "number" },
+        "napStart": { "type": "string", "maxLength": 10 },
+        "napEnd": { "type": "string", "maxLength": 10 },
+        "napDurationMinutes": { "type": "number" },
+        "napSkipped": { "type": "boolean" },
+        "fallingAsleepBehavior": { "type": "string", "maxLength": 200 },
+        "resistedBedtime": { "type": "boolean" },
+        "wokeCrying": { "type": "boolean" },
+        "requiredComfort": { "type": "boolean" },
+        "notableChanges": { "type": "string", "maxLength": 300 },
+        "resettledWith": { "type": "string", "maxLength": 300 },
+        "parentNotes": { "type": "string", "maxLength": 500 },
+        "parentFeeling": { "type": "string", "enum": ["calm", "hopeful", "tired", "stressed", "overwhelmed"], "maxLength": 24 },
+        "followedRoutine": { "type": "string", "enum": ["yes", "mostly", "no"], "maxLength": 16 },
+        "isEstimated": { "type": "boolean" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "profileId", "date", "createdAt"]
+    },
+    "Assessment": {
+      "title": "Assessment",
+      "description": "Saved toddler sleep assessment snapshot linked to a child profile",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "planId": { "type": "string", "maxLength": 128 },
+        "source": { "type": "string", "enum": ["initial_assessment", "child_reassessment"], "maxLength": 32 },
+        "toddlerName": { "type": "string", "maxLength": 100 },
+        "ageMonths": { "type": "number" },
+        "wakeTime": { "type": "string", "maxLength": 10 },
+        "bedtime": { "type": "string", "maxLength": 10 },
+        "naps": { "type": "number" },
+        "napStart": { "type": "string", "maxLength": 10 },
+        "napEnd": { "type": "string", "maxLength": 10 },
+        "nightWakings": { "type": "number" },
+        "wakeDuration": { "type": "string", "maxLength": 50 },
+        "resettleMethod": { "type": "string", "maxLength": 300 },
+        "problem": { "type": "string", "maxLength": 1000 },
+        "emotionalState": { "type": "string", "maxLength": 200 },
+        "parentStyle": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "profileId", "source", "createdAt"]
+    },
+    "SupportInquiry": {
+      "title": "SupportInquiry",
+      "description": "Customer support inquiry submitted from /support",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["name", "email", "message", "createdAt"]
+    },
+    "RecommendationRecord": {
+      "title": "RecommendationRecord",
+      "description": "Tracked sleep coaching recommendation and parent feedback linked to a child profile",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "sourcePlanId": { "type": "string", "maxLength": 128 },
+        "sourceReviewId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 450 },
+        "reason": { "type": "string", "maxLength": 350 },
+        "priority": { "type": "string", "enum": ["high", "normal", "low"], "maxLength": 16 },
+        "suggestedDurationDays": { "type": "number" },
+        "relatedObservations": { "type": "string", "maxLength": 240 },
+        "adaptationType": {
+          "type": "string",
+          "enum": ["new", "continue", "adjust", "pause", "replace"],
+          "maxLength": 16
+        },
+        "relatedHistoricalData": { "type": "string", "maxLength": 240 },
+        "expectedObservation": { "type": "string", "maxLength": 240 },
+        "status": {
+          "type": "string",
+          "enum": ["suggested", "accepted", "in_progress", "followed", "partially_followed", "not_followed", "paused", "completed", "superseded"],
+          "maxLength": 24
+        },
+        "parentFeedback": {
+          "type": "string",
+          "enum": ["working", "partly_working", "not_working", "not_tried", "need_help"],
+          "maxLength": 24
+        },
+        "parentComment": { "type": "string", "maxLength": 300 },
+        "aiAction": {
+          "type": "string",
+          "enum": ["continue", "adjust", "pause", "reassess", "escalate"],
+          "maxLength": 16
+        },
+        "reviewDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "profileId", "title", "description", "status", "createdAt", "updatedAt"]
+    },
+    "SleepReview": {
+      "title": "SleepReview",
+      "description": "Structured adaptive sleep progress review snapshot for a child profile",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "schemaVersion": { "type": "number" },
+        "coachMode": { "type": "string", "enum": ["continue", "adjust", "pause", "reassess", "escalate"], "maxLength": 16 },
+        "analysisPeriod": { "type": "string", "enum": ["last_7_days", "last_14_days", "last_30_days"], "maxLength": 20 },
+        "childContextSummary": { "type": "string", "maxLength": 900 },
+        "sourceRecordCount": { "type": "number" },
+        "parentConcerns": { "type": "string", "maxLength": 800 },
+        "dataQuality": { "type": "object" },
+        "progressSummary": { "type": "object" },
+        "previousRecommendationsReview": { "type": "array" },
+        "newRecommendations": { "type": "array" },
+        "parentActionPlan": { "type": "array" },
+        "followUpQuestions": { "type": "array" },
+        "whatToRecordNext": { "type": "array" },
+        "safetyFlags": { "type": "array" },
+        "nextReviewSuggested": { "type": "string", "maxLength": 200 },
+        "patternSummary": { "type": "object" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "profileId", "schemaVersion", "coachMode", "analysisPeriod", "childContextSummary", "sourceRecordCount", "nextReviewSuggested", "createdAt"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": "UserAccount",
+      "description": "Parent account metadata and default timezone"
+    },
+    "leads/{leadId}": {
+      "schema": "Lead",
+      "description": "Storage for quiz leads (admin or owner read only)"
+    },
+    "plans/{planId}": {
+      "schema": "Plan",
+      "description": "Storage for generated baseline and adaptive sleep plans"
+    },
+    "assessments/{assessmentId}": {
+      "schema": "Assessment",
+      "description": "Saved historical sleep assessments linked to child profiles"
+    },
+    "childProfiles/{profileId}": {
+      "schema": "ChildProfile",
+      "description": "Living sleep profiles owned by authenticated parents"
+    },
+    "childProfiles/{profileId}/sleepLogs/{logId}": {
+      "schema": "SleepLog",
+      "description": "Daily sleep tracking logs scoped to a parent-owned child profile"
+    },
+    "recommendationHistory/{recId}": {
+      "schema": "RecommendationRecord",
+      "description": "Tracked sleep recommendations and parent implementation feedback scoped to parent & child"
+    },
+    "sleepReviews/{reviewId}": {
+      "schema": "SleepReview",
+      "description": "Immutable structured Sleep Progress Review snapshots scoped to parent & child"
+    },
+    "supportInquiries/{inquiryId}": {
+      "schema": "SupportInquiry",
+      "description": "Storage for customer support messages (admin read only)"
+    }
+  }
+}

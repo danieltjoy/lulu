@@ -1,0 +1,94 @@
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700&display=swap');
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-playfair: 'Playfair Display', serif;
+  
+  --color-navy-deep: #1E3A5F;
+  --color-navy-medium: #2C4E80;
+  
+  --color-sage-base: #7FAF8E;
+  --color-sage-light: #B8D4BE;
+  --color-sage-tint: #EAF2EC;
+  
+  --color-lavender-base: #9B8EC4;
+  --color-lavender-light: #D6CFEE;
+  
+  --color-amber-base: #E8A55A;
+  --color-cream-base: #FDF3E3;
+  
+  --color-neutral-bg: #FAFAF8;
+  --color-neutral-card: #F0EDE8;
+  --color-neutral-text: #2D2D2D;
+  --color-neutral-muted: #6B7280;
+}
+
+.dark {
+  --color-neutral-bg: #0A0F1C;
+  --color-neutral-card: #111827;
+  --color-neutral-text: #F1F5F9;
+  --color-neutral-muted: #94A3B8;
+  
+  --color-navy-deep: #F8FAFC;
+  --color-navy-medium: #CBD5E1;
+  
+  --color-sage-base: #7FAF8E;
+  --color-sage-light: #334155;
+  --color-sage-tint: #1E293B;
+  
+  --color-lavender-base: #8B7BB4;
+  --color-lavender-light: #312E81;
+  
+  --color-amber-base: #D97706;
+  --color-cream-base: #0F172A;
+}
+
+body {
+  background-color: var(--color-neutral-bg);
+  color: var(--color-neutral-text);
+}
+
+.markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 {
+  font-weight: 600;
+  margin-top: 1.5em;
+  margin-bottom: 0.5em;
+  color: var(--color-navy-deep);
+}
+.markdown-body h1 {
+  font-size: 1.5rem;
+  line-height: 2rem;
+}
+.markdown-body h2 {
+  font-size: 1.25rem;
+  line-height: 1.75rem;
+  color: var(--color-navy-medium);
+}
+.markdown-body h3 {
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+  color: var(--color-navy-medium);
+}
+.markdown-body p, .markdown-body ul, .markdown-body ol {
+  margin-top: 1em;
+  margin-bottom: 1em;
+  color: var(--color-neutral-muted);
+}
+.markdown-body ul {
+  list-style-type: disc;
+  padding-left: 1.5em;
+}
+.markdown-body ol {
+  list-style-type: decimal;
+  padding-left: 1.5em;
+}
+.markdown-body li {
+  margin-top: 0.25em;
+  margin-bottom: 0.25em;
+  color: var(--color-neutral-muted);
+}
+.markdown-body strong {
+  font-weight: 600;
+  color: var(--color-navy-deep);
+}
+

@@ -1,0 +1,437 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'daniel.tjoy@gmail.com';
+    }
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidOptionalUserId(data) {
+      return !('userId' in data)
+        || (isSignedIn() && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid);
+    }
+    function isProfileOwner(profileId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/childProfiles/$(profileId))
+        && get(/databases/$(database)/documents/childProfiles/$(profileId)).data.userId == request.auth.uid;
+    }
+
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['userId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'email', 'timezone', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64));
+    }
+
+    function isValidLead(data) {
+      return data.keys().hasAll(['email', 'createdAt'])
+        && data.keys().hasOnly([
+          'userId', 'motherName', 'toddlerName', 'gender', 'email', 'whatsapp',
+          'age', 'wakeTime', 'bedtime', 'naps', 'napStart', 'napEnd',
+          'nightWakings', 'wakeDuration', 'resettleMethod', 'problem',
+          'emotionalState', 'parentStyle', 'createdAt'
+        ])
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+        && data.createdAt == request.time
+        && isValidOptionalUserId(data)
+        && (!('motherName' in data) || (data.motherName is string && data.motherName.size() <= 100))
+        && (!('toddlerName' in data) || (data.toddlerName is string && data.toddlerName.size() <= 100))
+        && (!('gender' in data) || (data.gender is string && data.gender.size() <= 50))
+        && (!('whatsapp' in data) || (data.whatsapp is string && data.whatsapp.size() <= 50))
+        && (!('age' in data) || (data.age is string && data.age.size() <= 10))
+        && (!('wakeTime' in data) || (data.wakeTime is string && data.wakeTime.size() <= 10))
+        && (!('bedtime' in data) || (data.bedtime is string && data.bedtime.size() <= 10))
+        && (!('naps' in data) || (data.naps is string && data.naps.size() <= 10))
+        && (!('napStart' in data) || (data.napStart is string && data.napStart.size() <= 10))
+        && (!('napEnd' in data) || (data.napEnd is string && data.napEnd.size() <= 10))
+        && (!('nightWakings' in data) || (data.nightWakings is string && data.nightWakings.size() <= 10))
+        && (!('wakeDuration' in data) || (data.wakeDuration is string && data.wakeDuration.size() <= 50))
+        && (!('resettleMethod' in data) || (data.resettleMethod is string && data.resettleMethod.size() <= 300))
+        && (!('problem' in data) || (data.problem is string && data.problem.size() <= 1000))
+        && (!('emotionalState' in data) || (data.emotionalState is string && data.emotionalState.size() <= 200))
+        && (!('parentStyle' in data) || (data.parentStyle is string && data.parentStyle.size() <= 200));
+    }
+
+    function isValidPlan(data) {
+      return data.keys().hasAll(['content', 'createdAt'])
+        && data.keys().hasOnly([
+          'userId', 'content', 'toddlerName', 'profileId', 'assessmentId',
+          'planVersion', 'parentPlanId', 'mode', 'createdAt'
+        ])
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 100000
+        && data.createdAt == request.time
+        && isValidOptionalUserId(data)
+        && (!('toddlerName' in data) || (data.toddlerName is string && data.toddlerName.size() <= 100))
+        && (!('profileId' in data) || (isSignedIn() && data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)))
+        && (!('assessmentId' in data) || (isSignedIn() && data.assessmentId is string && isValidId(data.assessmentId)))
+        && (!('planVersion' in data) || (data.planVersion is number && data.planVersion >= 1 && data.planVersion <= 1000))
+        && (!('parentPlanId' in data) || (data.parentPlanId is string && isValidId(data.parentPlanId)))
+        && (!('mode' in data) || (data.mode in ['baseline', 'adaptive_checkin']));
+    }
+
+    function isValidChildProfile(data) {
+      return data.keys().hasAll([
+          'userId', 'toddlerName', 'ageMonths', 'gender', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'motherName', 'toddlerName', 'dateOfBirth', 'ageMonths', 'gender',
+          'timezone', 'status',
+          'baselineWakeTime', 'baselineBedtime', 'baselineNaps', 'napSchedule',
+          'typicalNapDurationMinutes', 'approxTotalDailySleepHours',
+          'nightWakingFrequency', 'typicalNightWakingDuration',
+          'fallingAsleepMethod', 'nightResettleMethod', 'sleepEnvironment',
+          'preferredStyle', 'primaryChallenge', 'latestPlanId', 'currentSleepScore',
+          'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid
+        && data.toddlerName is string && data.toddlerName.size() > 0 && data.toddlerName.size() <= 100
+        && data.ageMonths is number && data.ageMonths >= 1 && data.ageMonths <= 120
+        && data.gender in ['boy', 'girl', 'neutral']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('motherName' in data) || (data.motherName is string && data.motherName.size() <= 100))
+        && (!('dateOfBirth' in data) || (data.dateOfBirth is string && (data.dateOfBirth.size() == 0 || (data.dateOfBirth.size() == 10 && data.dateOfBirth.matches('^\\d{4}-\\d{2}-\\d{2}$')))))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64))
+        && (!('status' in data) || (data.status in ['active', 'archived']))
+        && (!('baselineWakeTime' in data) || (data.baselineWakeTime is string && data.baselineWakeTime.size() <= 10))
+        && (!('baselineBedtime' in data) || (data.baselineBedtime is string && data.baselineBedtime.size() <= 10))
+        && (!('baselineNaps' in data) || (data.baselineNaps is number && data.baselineNaps >= 0 && data.baselineNaps <= 5))
+        && (!('napSchedule' in data) || (data.napSchedule is string && data.napSchedule.size() <= 120))
+        && (!('typicalNapDurationMinutes' in data) || (data.typicalNapDurationMinutes is number && data.typicalNapDurationMinutes >= 0 && data.typicalNapDurationMinutes <= 360))
+        && (!('approxTotalDailySleepHours' in data) || (data.approxTotalDailySleepHours is number && data.approxTotalDailySleepHours >= 2 && data.approxTotalDailySleepHours <= 22))
+        && (!('nightWakingFrequency' in data) || (data.nightWakingFrequency is string && data.nightWakingFrequency.size() <= 100))
+        && (!('typicalNightWakingDuration' in data) || (data.typicalNightWakingDuration is string && data.typicalNightWakingDuration.size() <= 100))
+        && (!('fallingAsleepMethod' in data) || (data.fallingAsleepMethod is string && data.fallingAsleepMethod.size() <= 200))
+        && (!('nightResettleMethod' in data) || (data.nightResettleMethod is string && data.nightResettleMethod.size() <= 200))
+        && (!('sleepEnvironment' in data) || (data.sleepEnvironment is string && data.sleepEnvironment.size() <= 300))
+        && (!('preferredStyle' in data) || (data.preferredStyle is string && data.preferredStyle.size() <= 200))
+        && (!('primaryChallenge' in data) || (data.primaryChallenge is string && data.primaryChallenge.size() <= 1000))
+        && (!('latestPlanId' in data) || (data.latestPlanId is string && data.latestPlanId.size() <= 128))
+        && (!('currentSleepScore' in data) || (data.currentSleepScore is number && data.currentSleepScore >= 0 && data.currentSleepScore <= 100));
+    }
+
+    function isValidSleepLog(data) {
+      return data.keys().hasAll([
+          'userId', 'profileId', 'date', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'profileId', 'date',
+          'bedtime', 'fellAsleepTime', 'wakeTime', 'nightWakingsCount',
+          'nightWakingDurationMinutes', 'neededParentAssistance',
+          'napCount', 'napStart', 'napEnd', 'napDurationMinutes', 'napSkipped',
+          'fallingAsleepBehavior', 'resistedBedtime', 'wokeCrying',
+          'requiredComfort', 'notableChanges',
+          'resettledWith', 'parentNotes', 'parentFeeling', 'followedRoutine', 'isEstimated',
+          'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid
+        && data.profileId is string && isValidId(data.profileId)
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.createdAt is timestamp
+        && (!('bedtime' in data) || (data.bedtime is string && data.bedtime.size() <= 10))
+        && (!('fellAsleepTime' in data) || (data.fellAsleepTime is string && data.fellAsleepTime.size() <= 10))
+        && (!('wakeTime' in data) || (data.wakeTime is string && data.wakeTime.size() <= 10))
+        && (!('nightWakingsCount' in data) || (data.nightWakingsCount is number && data.nightWakingsCount >= 0 && data.nightWakingsCount <= 15))
+        && (!('nightWakingDurationMinutes' in data) || (data.nightWakingDurationMinutes is number && data.nightWakingDurationMinutes >= 0 && data.nightWakingDurationMinutes <= 600))
+        && (!('neededParentAssistance' in data) || (data.neededParentAssistance in ['yes', 'no', 'unsure']))
+        && (!('napCount' in data) || (data.napCount is number && data.napCount >= 0 && data.napCount <= 5))
+        && (!('napStart' in data) || (data.napStart is string && data.napStart.size() <= 10))
+        && (!('napEnd' in data) || (data.napEnd is string && data.napEnd.size() <= 10))
+        && (!('napDurationMinutes' in data) || (data.napDurationMinutes is number && data.napDurationMinutes >= 0 && data.napDurationMinutes <= 360))
+        && (!('napSkipped' in data) || data.napSkipped is bool)
+        && (!('fallingAsleepBehavior' in data) || (data.fallingAsleepBehavior is string && data.fallingAsleepBehavior.size() <= 200))
+        && (!('resistedBedtime' in data) || data.resistedBedtime is bool)
+        && (!('wokeCrying' in data) || data.wokeCrying is bool)
+        && (!('requiredComfort' in data) || data.requiredComfort is bool)
+        && (!('notableChanges' in data) || (data.notableChanges is string && data.notableChanges.size() <= 300))
+        && (!('resettledWith' in data) || (data.resettledWith is string && data.resettledWith.size() <= 300))
+        && (!('parentNotes' in data) || (data.parentNotes is string && data.parentNotes.size() <= 500))
+        && (!('parentFeeling' in data) || (data.parentFeeling in ['calm', 'hopeful', 'tired', 'stressed', 'overwhelmed']))
+        && (!('followedRoutine' in data) || (data.followedRoutine in ['yes', 'mostly', 'no']))
+        && (!('isEstimated' in data) || data.isEstimated is bool)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAssessment(data) {
+      return data.keys().hasAll(['userId', 'profileId', 'source', 'createdAt'])
+        && data.keys().hasOnly([
+          'userId', 'profileId', 'planId', 'source', 'toddlerName', 'ageMonths',
+          'wakeTime', 'bedtime', 'naps', 'napStart', 'napEnd',
+          'nightWakings', 'wakeDuration', 'resettleMethod', 'problem',
+          'emotionalState', 'parentStyle', 'createdAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid
+        && data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)
+        && data.source in ['initial_assessment', 'child_reassessment']
+        && data.createdAt == request.time
+        && (!('planId' in data) || (data.planId is string && isValidId(data.planId)))
+        && (!('toddlerName' in data) || (data.toddlerName is string && data.toddlerName.size() <= 100))
+        && (!('ageMonths' in data) || (data.ageMonths is number && data.ageMonths >= 1 && data.ageMonths <= 120))
+        && (!('wakeTime' in data) || (data.wakeTime is string && data.wakeTime.size() <= 10))
+        && (!('bedtime' in data) || (data.bedtime is string && data.bedtime.size() <= 10))
+        && (!('naps' in data) || (data.naps is number && data.naps >= 0 && data.naps <= 5))
+        && (!('napStart' in data) || (data.napStart is string && data.napStart.size() <= 10))
+        && (!('napEnd' in data) || (data.napEnd is string && data.napEnd.size() <= 10))
+        && (!('nightWakings' in data) || (data.nightWakings is number && data.nightWakings >= 0 && data.nightWakings <= 15))
+        && (!('wakeDuration' in data) || (data.wakeDuration is string && data.wakeDuration.size() <= 50))
+        && (!('resettleMethod' in data) || (data.resettleMethod is string && data.resettleMethod.size() <= 300))
+        && (!('problem' in data) || (data.problem is string && data.problem.size() <= 1000))
+        && (!('emotionalState' in data) || (data.emotionalState is string && data.emotionalState.size() <= 200))
+        && (!('parentStyle' in data) || (data.parentStyle is string && data.parentStyle.size() <= 200));
+    }
+
+    function isValidSupportInquiry(data) {
+      return data.keys().hasAll(['name', 'email', 'message', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'name', 'email', 'phone', 'message', 'createdAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 200
+        && data.message is string && data.message.size() > 0 && data.message.size() <= 2000
+        && data.createdAt == request.time
+        && isValidOptionalUserId(data)
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 50));
+    }
+
+    function isValidRecommendation(data) {
+      return data.keys().hasAll(['userId', 'profileId', 'title', 'description', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'profileId', 'sourcePlanId', 'sourceReviewId',
+          'title', 'description', 'reason', 'priority', 'suggestedDurationDays',
+          'relatedObservations', 'adaptationType', 'relatedHistoricalData', 'expectedObservation',
+          'status', 'parentFeedback', 'parentComment',
+          'aiAction', 'reviewDate', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid
+        && data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 120
+        && data.description is string && data.description.size() > 0 && data.description.size() <= 450
+        && data.status in ['suggested', 'accepted', 'in_progress', 'followed', 'partially_followed', 'not_followed', 'paused', 'completed', 'superseded']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('sourcePlanId' in data) || (data.sourcePlanId is string && isValidId(data.sourcePlanId)))
+        && (!('sourceReviewId' in data) || (data.sourceReviewId is string && isValidId(data.sourceReviewId)))
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 350))
+        && (!('priority' in data) || (data.priority in ['high', 'normal', 'low']))
+        && (!('suggestedDurationDays' in data) || (data.suggestedDurationDays is number && data.suggestedDurationDays >= 1 && data.suggestedDurationDays <= 30))
+        && (!('relatedObservations' in data) || (data.relatedObservations is string && data.relatedObservations.size() <= 240))
+        && (!('adaptationType' in data) || (data.adaptationType in ['new', 'continue', 'adjust', 'pause', 'replace']))
+        && (!('relatedHistoricalData' in data) || (data.relatedHistoricalData is string && data.relatedHistoricalData.size() <= 240))
+        && (!('expectedObservation' in data) || (data.expectedObservation is string && data.expectedObservation.size() <= 240))
+        && (!('parentFeedback' in data) || (data.parentFeedback in ['working', 'partly_working', 'not_working', 'not_tried', 'need_help']))
+        && (!('parentComment' in data) || (data.parentComment is string && data.parentComment.size() <= 300))
+        && (!('aiAction' in data) || (data.aiAction in ['continue', 'adjust', 'pause', 'reassess', 'escalate']))
+        && (!('reviewDate' in data) || (data.reviewDate is string && data.reviewDate.size() <= 40));
+    }
+
+    function isValidRecommendationTransition(oldStatus, newStatus) {
+      return (oldStatus in ['completed', 'superseded'])
+        ? newStatus == oldStatus
+        : (newStatus != 'suggested' || oldStatus == 'suggested');
+    }
+
+    function isValidSleepReview(data) {
+      return data.keys().hasAll([
+          'userId', 'profileId', 'schemaVersion', 'coachMode',
+          'analysisPeriod', 'childContextSummary', 'sourceRecordCount',
+          'nextReviewSuggested', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'profileId', 'schemaVersion', 'coachMode', 'analysisPeriod',
+          'childContextSummary', 'sourceRecordCount', 'parentConcerns',
+          'dataQuality', 'progressSummary', 'previousRecommendationsReview',
+          'newRecommendations', 'parentActionPlan', 'followUpQuestions',
+          'whatToRecordNext', 'safetyFlags', 'nextReviewSuggested',
+          'patternSummary', 'createdAt'
+        ])
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 && data.userId == request.auth.uid
+        && data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)
+        && data.schemaVersion == 1
+        && data.coachMode in ['continue', 'adjust', 'pause', 'reassess', 'escalate']
+        && data.analysisPeriod in ['last_7_days', 'last_14_days', 'last_30_days']
+        && data.childContextSummary is string && data.childContextSummary.size() > 0 && data.childContextSummary.size() <= 900
+        && data.sourceRecordCount is number && data.sourceRecordCount >= 0 && data.sourceRecordCount <= 1000
+        && data.nextReviewSuggested is string && data.nextReviewSuggested.size() > 0 && data.nextReviewSuggested.size() <= 200
+        && data.createdAt == request.time
+        && (!('parentConcerns' in data) || (data.parentConcerns is string && data.parentConcerns.size() <= 800))
+        && (!('dataQuality' in data) || (data.dataQuality is map && data.dataQuality.keys().hasOnly(['recordsAnalysed', 'sufficientData', 'limitations'])))
+        && (!('progressSummary' in data) || (data.progressSummary is map && data.progressSummary.keys().hasOnly(['improvements', 'unchangedAreas', 'areasNeedingAttention'])))
+        && (!('previousRecommendationsReview' in data) || (data.previousRecommendationsReview is list && data.previousRecommendationsReview.size() <= 10 && (data.previousRecommendationsReview.size() == 0 || data.previousRecommendationsReview[0] is map)))
+        && (!('newRecommendations' in data) || (data.newRecommendations is list && data.newRecommendations.size() <= 5 && (data.newRecommendations.size() == 0 || data.newRecommendations[0] is map)))
+        && (!('parentActionPlan' in data) || (data.parentActionPlan is list && data.parentActionPlan.size() <= 7 && (data.parentActionPlan.size() == 0 || data.parentActionPlan[0] is map)))
+        && (!('followUpQuestions' in data) || (data.followUpQuestions is list && data.followUpQuestions.size() <= 5 && (data.followUpQuestions.size() == 0 || data.followUpQuestions[0] is string)))
+        && (!('whatToRecordNext' in data) || (data.whatToRecordNext is list && data.whatToRecordNext.size() <= 6 && (data.whatToRecordNext.size() == 0 || data.whatToRecordNext[0] is string)))
+        && (!('safetyFlags' in data) || (data.safetyFlags is list && data.safetyFlags.size() <= 12 && (data.safetyFlags.size() == 0 || data.safetyFlags[0] is map)))
+        && (!('patternSummary' in data) || data.patternSummary is map);
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isVerifiedUser() && userId == request.auth.uid));
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && userId == request.auth.uid
+        && isValidUserAccount(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'timezone', 'updatedAt']);
+      allow delete: if isValidId(userId) && (isAdmin() || (isVerifiedUser() && userId == request.auth.uid));
+    }
+
+    match /leads/{leadId} {
+      allow get: if isValidId(leadId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(leadId) && isValidLead(incoming());
+    }
+
+    match /plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(planId) && isValidPlan(incoming());
+      allow update: if isValidId(planId)
+        && isVerifiedUser()
+        && existing().userId == request.auth.uid
+        && !('profileId' in existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['profileId'])
+        && incoming().profileId is string
+        && isValidId(incoming().profileId)
+        && isProfileOwner(incoming().profileId);
+      allow delete: if isValidId(planId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    match /assessments/{assessmentId} {
+      allow get: if isValidId(assessmentId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidId(assessmentId)
+        && isVerifiedUser()
+        && isValidAssessment(incoming());
+      allow delete: if isValidId(assessmentId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    match /childProfiles/{profileId} {
+      allow get: if isValidId(profileId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidId(profileId)
+        && isVerifiedUser()
+        && isValidChildProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId)
+        && isVerifiedUser()
+        && (isAdmin() || existing().userId == request.auth.uid)
+        && isValidChildProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly([
+          'motherName', 'toddlerName', 'dateOfBirth', 'ageMonths', 'gender',
+          'timezone', 'status',
+          'baselineWakeTime', 'baselineBedtime', 'baselineNaps', 'napSchedule',
+          'typicalNapDurationMinutes', 'approxTotalDailySleepHours',
+          'nightWakingFrequency', 'typicalNightWakingDuration',
+          'fallingAsleepMethod', 'nightResettleMethod', 'sleepEnvironment',
+          'preferredStyle', 'primaryChallenge', 'latestPlanId', 'currentSleepScore', 'updatedAt'
+        ]));
+      allow delete: if isValidId(profileId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+
+      match /sleepLogs/{logId} {
+        allow get: if isValidId(profileId) && isValidId(logId)
+          && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid && isProfileOwner(profileId)));
+        allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid && isProfileOwner(profileId));
+        allow create: if isValidId(profileId) && isValidId(logId)
+          && isVerifiedUser()
+          && isValidSleepLog(incoming())
+          && incoming().profileId == profileId
+          && incoming().createdAt == request.time
+          && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+          && isProfileOwner(profileId);
+        allow update: if isValidId(profileId) && isValidId(logId)
+          && isVerifiedUser()
+          && (isAdmin() || (existing().userId == request.auth.uid && isProfileOwner(profileId)))
+          && isValidSleepLog(incoming())
+          && incoming().userId == existing().userId
+          && incoming().profileId == existing().profileId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'date', 'bedtime', 'fellAsleepTime', 'wakeTime', 'nightWakingsCount',
+            'nightWakingDurationMinutes', 'neededParentAssistance',
+            'napCount', 'napStart', 'napEnd', 'napDurationMinutes', 'napSkipped',
+            'fallingAsleepBehavior', 'resistedBedtime', 'wokeCrying',
+            'requiredComfort', 'notableChanges',
+            'resettledWith', 'parentNotes', 'parentFeeling', 'followedRoutine', 'isEstimated',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(profileId) && isValidId(logId)
+          && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid && isProfileOwner(profileId)));
+      }
+    }
+
+    match /recommendationHistory/{recId} {
+      allow get: if isValidId(recId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidId(recId)
+        && isVerifiedUser()
+        && isValidRecommendation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(recId)
+        && isVerifiedUser()
+        && (isAdmin() || (existing().userId == request.auth.uid && isProfileOwner(existing().profileId)))
+        && isValidRecommendation(incoming())
+        && incoming().userId == existing().userId
+        && incoming().profileId == existing().profileId
+        && incoming().title == existing().title
+        && incoming().description == existing().description
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isValidRecommendationTransition(existing().status, incoming().status)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'parentFeedback', 'parentComment', 'aiAction',
+          'reviewDate', 'updatedAt'
+        ]);
+      allow delete: if isValidId(recId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    match /sleepReviews/{reviewId} {
+      allow get: if isValidId(reviewId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidId(reviewId)
+        && isVerifiedUser()
+        && isValidSleepReview(incoming());
+      allow delete: if isValidId(reviewId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    match /supportInquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(inquiryId) && isValidSupportInquiry(incoming());
+    }
+  }
+}

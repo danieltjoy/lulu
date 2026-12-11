@@ -1,0 +1,8 @@
+{
+  "name": "Lullaby & Nest",
+  "description": "A personalized toddler sleep plan generator by Lullaby & Nest.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
