@@ -23,20 +23,48 @@ import {
 } from "./src/utils/adaptiveSafety.ts";
 import { generateAdaptiveSleepReview } from "./src/services/adaptiveSleepCoachService.ts";
 import { validateAdaptiveReviewPayload } from "./src/services/sleepContextService.ts";
+import {
+  PublicFirebaseConfig,
+  buildRuntimeEnvConfigScript,
+  resolveAppEnvironment,
+  resolveRuntimeFirebaseConfig,
+  resolveServerPort,
+} from "./src/utils/firebaseEnv.ts";
 
-function getFirebaseProjectId(): string | null {
+function loadDevFallbackFirebaseConfig(): unknown {
   try {
     const raw = fs.readFileSync(path.join(process.cwd(), "firebase-applet-config.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    const id = typeof parsed?.projectId === "string" ? parsed.projectId.trim() : "";
-    if (!id || id === "remixed-project-id") return null;
-    return id;
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-const firebaseProjectId = getFirebaseProjectId();
+const isProductionNodeEnv = (process.env.NODE_ENV || "").trim().toLowerCase() === "production";
+const appEnv = resolveAppEnvironment(process.env);
+const firebaseConfigResult = resolveRuntimeFirebaseConfig(
+  process.env,
+  loadDevFallbackFirebaseConfig
+);
+
+if (!firebaseConfigResult.ok) {
+  const errMsg =
+    "error" in firebaseConfigResult
+      ? firebaseConfigResult.error
+      : "Invalid Firebase configuration.";
+  if (appEnv !== "development") {
+    throw new Error(`[startup] Fail-closed Firebase configuration error (${appEnv}): ${errMsg}`);
+  }
+  if (isProductionNodeEnv) {
+    throw new Error(`[startup] Fail-closed Firebase configuration error (NODE_ENV=production): ${errMsg}`);
+  }
+  console.warn(`[startup] Firebase development configuration unavailable: ${errMsg}`);
+}
+
+const runtimeFirebaseConfig: PublicFirebaseConfig | null = firebaseConfigResult.ok
+  ? firebaseConfigResult.config
+  : null;
+const firebaseProjectId = runtimeFirebaseConfig?.projectId || null;
 const adminApp = firebaseProjectId
   ? (getApps().length ? getApp() : initializeApp({ projectId: firebaseProjectId }))
   : null;
@@ -226,7 +254,7 @@ async function generateValidatedMarkdownSse(
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = resolveServerPort(process.env);
 
   app.set('trust proxy', 1);
   const json32 = express.json({ limit: '32kb' });
@@ -245,9 +273,21 @@ async function startServer() {
     return next(err);
   });
 
-  // API routes FIRST
+  // API & runtime config routes FIRST
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
+  });
+
+  app.get("/env-config.js", (req, res) => {
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (!runtimeFirebaseConfig) {
+      return res
+        .status(500)
+        .send('console.error("Firebase runtime configuration is missing or invalid.");\n');
+    }
+    return res.status(200).send(buildRuntimeEnvConfigScript(runtimeFirebaseConfig));
   });
 
   app.post("/api/generateSleepPlan", async (req, res) => {
@@ -302,6 +342,14 @@ async function startServer() {
         livingContext?.sleepEnvironment,
       ]);
 
+      const previousConcernMatch = livingContext?.previousAssessmentSummary?.match(/concern\s+"([^"]+)"/i);
+      const previousSymptomText = previousConcernMatch
+        ? previousConcernMatch[1]
+        : livingContext?.previousAssessmentSummary;
+      const historicalPreScreen = previousSymptomText
+        ? screenInputForMedicalRedFlags([previousSymptomText])
+        : null;
+
       if (preScreen.hasUrgentRedFlag) {
         console.warn(`[sleep-plan-safety-event] urgent_medical=${preScreen.matchedSignals.join("; ")}`);
         const urgentPlanMarkdown = `# Important Medical Safety Notice for ${inputs.toddlerName}\n\nBecause your notes mention potential urgent health or breathing symptoms (${preScreen.matchedSignals.join("; ")}), routine sleep-training plans have been paused automatically.\n\n## Recommended Immediate Step\n- **Please consult your pediatrician or seek urgent medical evaluation first** to ensure ${inputs.toddlerName}'s breathing, comfort, and overall health are safe.\n- Do not begin behavioural sleep training, schedule compression, or crying-based settling while these warning signs are present.\n- Resume sleep routine coaching only once a qualified clinician confirms it is safe to proceed.\n\n---\n*⚠️ Medical Disclaimer: Educational sleep guidance is never a substitute for medical assessment or emergency care.*`;
@@ -315,9 +363,21 @@ async function startServer() {
         return;
       }
 
-      const urgentPreScreenDirective = preScreen.hasNonUrgentMedicalConcern
-        ? `\nPEDIATRIC CONSULTATION NOTICE: Parent notes include symptoms (${preScreen.matchedSignals.join("; ")}) that warrant consulting a pediatrician alongside gentle sleep routines.`
-        : "";
+      const urgentPreScreenDirectiveParts: string[] = [];
+      if (preScreen.hasNonUrgentMedicalConcern) {
+        urgentPreScreenDirectiveParts.push(
+          `\nPEDIATRIC CONSULTATION NOTICE: Parent notes include symptoms (${preScreen.matchedSignals.join("; ")}) that warrant consulting a pediatrician alongside gentle sleep routines.`
+        );
+      }
+      if (
+        historicalPreScreen &&
+        (historicalPreScreen.hasUrgentRedFlag || historicalPreScreen.hasNonUrgentMedicalConcern)
+      ) {
+        urgentPreScreenDirectiveParts.push(
+          `\nHISTORICAL ASSESSMENT HEALTH NOTICE: A prior assessment summary referenced unconfirmed/unresolved health symptoms (${historicalPreScreen.matchedSignals.join("; ")}); prominently advise verifying with the child's pediatrician that these symptoms are resolved or cleared before introducing behavioural sleep-routine changes.`
+        );
+      }
+      const urgentPreScreenDirective = urgentPreScreenDirectiveParts.join("");
 
       const systemInstruction = `You are a premium pediatric sleep plan generator, built using pediatric sleep science and aligned with AAP (American Academy of Pediatrics) safe sleep guidelines. You analyze toddler sleep patterns (12–48 months) and generate personalized, educational sleep coaching guidance.
 

@@ -120,6 +120,17 @@ export async function saveSleepReviewAndRecommendations(
     const reviewRef = doc(collection(db, 'sleepReviews'));
     const reviewId = reviewRef.id;
 
+    const isEscalated = review.coachMode === 'escalate';
+    const previousReviewsToSave = isEscalated
+      ? []
+      : review.previousRecommendationsReview.slice(0, 10);
+    const newRecommendationsToSave = isEscalated
+      ? []
+      : review.newRecommendations.slice(0, 5);
+    const parentActionPlanToSave = isEscalated
+      ? []
+      : review.parentActionPlan.slice(0, 7);
+
     const reviewDocPayload: Record<string, unknown> = {
       userId: clampStr(userId, 128),
       profileId: clampStr(profileId, 128),
@@ -130,11 +141,9 @@ export async function saveSleepReviewAndRecommendations(
       sourceRecordCount: Math.max(0, Math.min(1000, Math.round(review.dataQuality.recordsAnalysed || 0))),
       dataQuality: sanitizeFirestoreJsonValue(review.dataQuality),
       progressSummary: sanitizeFirestoreJsonValue(review.progressSummary),
-      previousRecommendationsReview: sanitizeFirestoreJsonValue(
-        review.previousRecommendationsReview.slice(0, 10)
-      ),
-      newRecommendations: sanitizeFirestoreJsonValue(review.newRecommendations.slice(0, 5)),
-      parentActionPlan: sanitizeFirestoreJsonValue(review.parentActionPlan.slice(0, 7)),
+      previousRecommendationsReview: sanitizeFirestoreJsonValue(previousReviewsToSave),
+      newRecommendations: sanitizeFirestoreJsonValue(newRecommendationsToSave),
+      parentActionPlan: sanitizeFirestoreJsonValue(parentActionPlanToSave),
       followUpQuestions: review.followUpQuestions.slice(0, 5),
       whatToRecordNext: review.whatToRecordNext.slice(0, 6),
       safetyFlags: sanitizeFirestoreJsonValue(review.safetyFlags.slice(0, 12)),
@@ -154,7 +163,7 @@ export async function saveSleepReviewAndRecommendations(
     const createdRecommendationIds: string[] = [];
     const todayStr = new Date().toISOString().slice(0, 10);
 
-    for (const rec of review.newRecommendations.slice(0, 5)) {
+    for (const rec of newRecommendationsToSave) {
       const cleanTitle = clampStr(rec.title, 120);
       const cleanDescription = clampStr(rec.description, 450);
       if (!cleanTitle || !cleanDescription) continue;
@@ -178,7 +187,7 @@ export async function saveSleepReviewAndRecommendations(
         ...(relatedHistoricalData ? { relatedHistoricalData } : {}),
         ...(expectedObservation ? { expectedObservation } : {}),
         status: 'suggested',
-        aiAction: review.coachMode === 'escalate' ? 'escalate' : 'continue',
+        aiAction: 'continue',
         reviewDate: todayStr,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -188,7 +197,7 @@ export async function saveSleepReviewAndRecommendations(
     const knownRecIds = new Set(options?.existingRecommendationIds || []);
     const knownStatuses = options?.existingRecommendationStatuses || {};
     const updatedRecIds = new Set<string>();
-    for (const prev of review.previousRecommendationsReview) {
+    for (const prev of previousReviewsToSave) {
       if (
         prev.recommendationId &&
         knownRecIds.has(prev.recommendationId) &&

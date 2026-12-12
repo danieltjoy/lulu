@@ -280,9 +280,12 @@ export default function SleepProgressReviewPanel({
         createdAt: nowDate,
       };
 
-      const validNewRecs = review.newRecommendations.filter(
-        (r) => String(r.title || '').trim() && String(r.description || '').trim()
-      );
+      const validNewRecs =
+        review.coachMode === 'escalate'
+          ? []
+          : review.newRecommendations.filter(
+              (r) => String(r.title || '').trim() && String(r.description || '').trim()
+            );
       const createdRecRecords: RecommendationRecord[] = validNewRecs
         .map((rec: any, idx: number) => ({
           id: createdRecommendationIds[idx],
@@ -674,7 +677,9 @@ export default function SleepProgressReviewPanel({
             </h3>
             {activeReview.previousRecommendationsReview.length === 0 ? (
               <p className="text-xs text-neutral-muted">
-                No previous tracked recommendations were recorded before this review. New recommendations below will appear here in your next check-in.
+                {activeReview.coachMode === 'escalate'
+                  ? 'Routine behavioural coaching recommendations are paused while medical guidance is prioritised.'
+                  : 'No previous tracked recommendations were recorded before this review. New recommendations below will appear here in your next check-in.'}
               </p>
             ) : (
               <div className="divide-y divide-sage-tint/60">
@@ -696,7 +701,7 @@ export default function SleepProgressReviewPanel({
           </div>
 
           {/* D. What Should We Try Next? */}
-          {activeReview.newRecommendations.length > 0 && (
+          {activeReview.coachMode !== 'escalate' && activeReview.newRecommendations.length > 0 && (
             <div className="bg-neutral-card rounded-2xl border border-sage-tint p-6 space-y-4">
               <div>
                 <h3 className="text-base font-semibold text-navy-deep">

@@ -98,6 +98,7 @@ export type SleepRangeFilter = '7d' | '14d' | '30d' | 'custom';
 
 export interface SleepTrendSummary {
   logsAnalyzed: number;
+  measurableLogsCount?: number;
   dateRange: { start: string; end: string } | null;
   avgBedtime: string | null;
   avgWakeTime: string | null;
@@ -108,6 +109,7 @@ export interface SleepTrendSummary {
   bedtimeSpreadMinutes: number;
   napDaysCount: number;
   missedNapDaysCount: number;
+  unloggedNapDaysCount?: number;
   estimatedLogsCount: number;
   wakingsDeltaRecentVsEarly: number | null;
   bedtimeShiftMinutesFromBaseline: number | null;
@@ -260,11 +262,15 @@ export function unwrapBedtimeMinutes(hhmm?: string): number | null {
   return mins < 12 * 60 ? mins + 24 * 60 : mins;
 }
 
-export function computeOvernightMinutes(bedtime?: string, wakeTime?: string): number | null {
-  const bed = parseClockMinutes(bedtime);
+export function computeOvernightMinutes(
+  bedtime?: string,
+  wakeTime?: string,
+  fellAsleepTime?: string
+): number | null {
+  const sleepStart = parseClockMinutes(fellAsleepTime) ?? parseClockMinutes(bedtime);
   const wake = parseClockMinutes(wakeTime);
-  if (bed === null || wake === null) return null;
-  let diff = wake - bed;
+  if (sleepStart === null || wake === null) return null;
+  let diff = wake - sleepStart;
   if (diff <= 0) diff += 1440;
   // Sanity bounds for toddler overnight span (3h to 16h)
   if (diff < 180 || diff > 960) return null;
@@ -294,6 +300,46 @@ export function getEffectiveNapMinutes(log: SleepLogEntry): number | null {
     return Math.round(log.napDurationMinutes);
   }
   return null;
+}
+
+export function hasMeasurableSleepData(log: SleepLogEntry): boolean {
+  if (!log || typeof log !== 'object') return false;
+  if (parseClockMinutes(log.bedtime) !== null) return true;
+  if (parseClockMinutes(log.fellAsleepTime) !== null) return true;
+  if (parseClockMinutes(log.wakeTime) !== null) return true;
+  if (log.napSkipped === true) return true;
+  if (getEffectiveNapMinutes(log) !== null) return true;
+  if (
+    typeof log.napDurationMinutes === 'number' &&
+    Number.isFinite(log.napDurationMinutes) &&
+    log.napDurationMinutes >= 0 &&
+    log.napDurationMinutes <= 360
+  ) {
+    return true;
+  }
+  if (
+    typeof log.napCount === 'number' &&
+    Number.isFinite(log.napCount) &&
+    log.napCount >= 0 &&
+    log.napCount <= 5
+  ) {
+    return true;
+  }
+  if (
+    typeof log.nightWakingsCount === 'number' &&
+    Number.isFinite(log.nightWakingsCount) &&
+    log.nightWakingsCount >= 0
+  ) {
+    return true;
+  }
+  if (
+    typeof log.nightWakingDurationMinutes === 'number' &&
+    Number.isFinite(log.nightWakingDurationMinutes) &&
+    log.nightWakingDurationMinutes >= 0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function getRecommendedSleepRangeHours(ageMonths: number): [number, number] {
@@ -365,24 +411,56 @@ export function formatTimestampDate(ts: unknown): string | null {
 }
 
 export function deduplicateSleepLogsByDate(logs: SleepLogEntry[]): SleepLogEntry[] {
-  const byDate = new Map<string, { log: SleepLogEntry; ts: number }>();
+  const byDate = new Map<
+    string,
+    { log: SleepLogEntry; updatedTs: number; createdTs: number }
+  >();
   for (const l of logs || []) {
-    if (!l || typeof l.date !== 'string' || !DATE_REGEX.test(l.date)) continue;
-    const nextTs = parseTimestampMs(l.updatedAt) || parseTimestampMs(l.createdAt);
-    const prev = byDate.get(l.date);
+    if (!l || typeof l.date !== 'string' || !isValidCalendarDate(l.date)) continue;
+    const cleanDate = l.date.trim();
+    const updatedTs = parseTimestampMs(l.updatedAt);
+    const createdTs = parseTimestampMs(l.createdAt);
+    const nextPrimaryTs = updatedTs || createdTs;
+
+    const prev = byDate.get(cleanDate);
     if (!prev) {
-      byDate.set(l.date, { log: l, ts: nextTs });
+      byDate.set(cleanDate, {
+        log: cleanDate === l.date ? l : { ...l, date: cleanDate },
+        updatedTs,
+        createdTs,
+      });
       continue;
     }
-    if (nextTs >= prev.ts) {
-      byDate.set(l.date, {
+
+    const prevPrimaryTs = prev.updatedTs || prev.createdTs;
+    let shouldReplace = false;
+    if (nextPrimaryTs > prevPrimaryTs) {
+      shouldReplace = true;
+    } else if (nextPrimaryTs === prevPrimaryTs) {
+      if (updatedTs !== prev.updatedTs) {
+        shouldReplace = updatedTs > prev.updatedTs;
+      } else if (createdTs !== prev.createdTs) {
+        shouldReplace = createdTs > prev.createdTs;
+      } else {
+        // Deterministic tie-breaker when timestamps are missing or identical:
+        // prefer records with measurable sleep data; otherwise keep the later record in input order.
+        const prevMeasurable = hasMeasurableSleepData(prev.log);
+        const nextMeasurable = hasMeasurableSleepData(l);
+        shouldReplace = nextMeasurable || !prevMeasurable;
+      }
+    }
+
+    if (shouldReplace) {
+      byDate.set(cleanDate, {
         log: {
           ...(prev.log.id && !l.id ? { id: prev.log.id } : {}),
           ...(prev.log.userId && !l.userId ? { userId: prev.log.userId } : {}),
           ...(prev.log.profileId && !l.profileId ? { profileId: prev.log.profileId } : {}),
           ...l,
+          date: cleanDate,
         },
-        ts: nextTs,
+        updatedTs,
+        createdTs,
       });
     }
   }
@@ -399,20 +477,20 @@ export function filterSleepLogsByRange(
   referenceDateStr?: string
 ): SleepLogEntry[] {
   if (!logs || logs.length === 0) return [];
-  const validLogs = logs.filter((l) => DATE_REGEX.test(l.date));
-  const sorted = [...validLogs].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = deduplicateSleepLogsByDate(logs);
   if (sorted.length === 0) return [];
 
   if (filterMode === 'custom') {
-    const start = DATE_REGEX.test(customStart || '') ? (customStart as string) : '0000-01-01';
-    const end = DATE_REGEX.test(customEnd || '') ? (customEnd as string) : '9999-12-31';
+    const start = isValidCalendarDate(customStart) ? customStart.trim() : '0000-01-01';
+    const end = isValidCalendarDate(customEnd) ? customEnd.trim() : '9999-12-31';
     return sorted.filter((l) => l.date >= start && l.date <= end);
   }
 
   const days = filterMode === '7d' ? 7 : filterMode === '14d' ? 14 : 30;
-  const anchor = referenceDateStr && DATE_REGEX.test(referenceDateStr)
-    ? referenceDateStr
-    : sorted[sorted.length - 1].date;
+  const anchor =
+    referenceDateStr && isValidCalendarDate(referenceDateStr)
+      ? referenceDateStr.trim()
+      : sorted[sorted.length - 1].date;
   const cutoff = shiftDateString(anchor, -(days - 1));
   return sorted.filter((l) => l.date >= cutoff && l.date <= anchor);
 }
@@ -428,6 +506,7 @@ export function aggregateSleepTrends(
   if (sorted.length === 0) {
     return {
       logsAnalyzed: 0,
+      measurableLogsCount: 0,
       dateRange: null,
       avgBedtime: null,
       avgWakeTime: null,
@@ -438,6 +517,7 @@ export function aggregateSleepTrends(
       bedtimeSpreadMinutes: 0,
       napDaysCount: 0,
       missedNapDaysCount: 0,
+      unloggedNapDaysCount: 0,
       estimatedLogsCount: 0,
       wakingsDeltaRecentVsEarly: null,
       bedtimeShiftMinutesFromBaseline: null,
@@ -452,11 +532,14 @@ export function aggregateSleepTrends(
   const napDurations: number[] = [];
   const completeDailyTotals: number[] = [];
   const wakingsValues: number[] = [];
+  let measurableLogsCount = 0;
   let napDaysCount = 0;
   let missedNapDaysCount = 0;
+  let unloggedNapDaysCount = 0;
   let estimatedLogsCount = 0;
 
   for (const log of sorted) {
+    if (hasMeasurableSleepData(log)) measurableLogsCount++;
     if (log.isEstimated) estimatedLogsCount++;
 
     const uBed = unwrapBedtimeMinutes(log.bedtime);
@@ -465,11 +548,11 @@ export function aggregateSleepTrends(
     const wMin = parseClockMinutes(log.wakeTime);
     if (wMin !== null) wakeMinutes.push(wMin);
 
-    const nightMin = computeOvernightMinutes(log.bedtime, log.wakeTime);
+    const nightMin = computeOvernightMinutes(log.bedtime, log.wakeTime, log.fellAsleepTime);
     if (nightMin !== null) overnightDurations.push(nightMin);
 
     let knownNapForDay: number | null = null;
-    if (log.napSkipped) {
+    if (log.napSkipped === true) {
       missedNapDaysCount++;
       knownNapForDay = 0;
     } else {
@@ -478,11 +561,14 @@ export function aggregateSleepTrends(
         napDaysCount++;
         napDurations.push(napMin);
         knownNapForDay = napMin;
-      } else if (typeof log.napDurationMinutes === 'number' && log.napDurationMinutes === 0) {
+      } else if (
+        (typeof log.napDurationMinutes === 'number' && log.napDurationMinutes === 0) ||
+        (typeof log.napCount === 'number' && log.napCount === 0)
+      ) {
         missedNapDaysCount++;
         knownNapForDay = 0;
       } else {
-        missedNapDaysCount++;
+        unloggedNapDaysCount++;
       }
     }
 
@@ -549,6 +635,7 @@ export function aggregateSleepTrends(
 
   return {
     logsAnalyzed: sorted.length,
+    measurableLogsCount,
     dateRange: { start: sorted[0].date, end: sorted[sorted.length - 1].date },
     avgBedtime: avgBedUnwrapped !== null ? formatClockMinutes(avgBedUnwrapped) : null,
     avgWakeTime: avgWakeNum !== null ? formatClockMinutes(avgWakeNum) : null,
@@ -561,6 +648,7 @@ export function aggregateSleepTrends(
     bedtimeSpreadMinutes,
     napDaysCount,
     missedNapDaysCount,
+    unloggedNapDaysCount,
     estimatedLogsCount,
     wakingsDeltaRecentVsEarly,
     bedtimeShiftMinutesFromBaseline,
@@ -579,24 +667,36 @@ export function generateSleepInsights(
   baseline?: { toddlerName?: string; ageMonths?: number }
 ): SleepInsightsResult {
   const childLabel = baseline?.toddlerName?.trim() || 'your child';
-  if (!logs || logs.length < 2) {
+  const validDedupedLogs = deduplicateSleepLogsByDate(logs || []);
+  const measurableLogs = validDedupedLogs.filter(hasMeasurableSleepData);
+
+  if (validDedupedLogs.length < 2) {
     return {
       hasSufficientData: false,
-      message: `Log at least 2 daily sleep records for ${childLabel} in this date range to view factual sleep pattern observations. Missing days are never estimated automatically.`,
+      message: `Log at least 2 distinct daily sleep records for ${childLabel} in this date range to view factual sleep pattern observations. Missing days are never estimated automatically.`,
+      insights: [],
+    };
+  }
+
+  if (measurableLogs.length < 2) {
+    return {
+      hasSufficientData: false,
+      message: `At least 2 logged days with measurable sleep data (such as bedtime, wake time, nap timing, or night wakings) for ${childLabel} are needed to view sleep pattern observations. Notes-only entries are excluded.`,
       insights: [],
     };
   }
 
   const insights: SleepInsight[] = [];
+  const bedtimeCount = validDedupedLogs.filter((l) => parseClockMinutes(l.bedtime) !== null).length;
 
-  if (summary.bedtimeSpreadMinutes >= 45) {
+  if (bedtimeCount >= 2 && summary.bedtimeSpreadMinutes >= 45) {
     insights.push({
       id: 'bedtime-spread',
       category: 'schedule',
       title: 'Variable bedtime timing observed',
       observation: `Logged bedtimes across these ${summary.logsAnalyzed} recorded day(s) varied by ${summary.bedtimeSpreadMinutes} minutes (averaging ${summary.avgBedtime ?? 'N/A'}). Greater evening consistency often helps toddlers settle more predictably.`,
     });
-  } else if (summary.avgBedtime) {
+  } else if (bedtimeCount >= 2 && summary.avgBedtime) {
     insights.push({
       id: 'bedtime-steady',
       category: 'schedule',
@@ -623,12 +723,13 @@ export function generateSleepInsights(
     }
   }
 
-  if (summary.missedNapDaysCount > 0 && summary.logsAnalyzed >= 3) {
+  if (summary.missedNapDaysCount > 0 && validDedupedLogs.length >= 3) {
+    const unloggedCount = summary.unloggedNapDaysCount ?? 0;
     insights.push({
       id: 'nap-skips',
       category: 'naps',
       title: 'Mixed daytime nap days recorded',
-      observation: `${summary.napDaysCount} of ${summary.logsAnalyzed} logged day(s) included a recorded nap${summary.avgNapMinutes ? ` averaging ${Math.floor(summary.avgNapMinutes / 60)}h ${summary.avgNapMinutes % 60}m` : ''}, while ${summary.missedNapDaysCount} day(s) had skipped or unlogged naps.`,
+      observation: `${summary.napDaysCount} of ${summary.logsAnalyzed} logged day(s) included a recorded nap${summary.avgNapMinutes ? ` averaging ${Math.floor(summary.avgNapMinutes / 60)}h ${summary.avgNapMinutes % 60}m` : ''}, while ${summary.missedNapDaysCount} day(s) had explicitly skipped naps${unloggedCount > 0 ? ` (${unloggedCount} day(s) unlogged)` : ''}.`,
     });
   }
 
@@ -640,7 +741,7 @@ export function generateSleepInsights(
         id: 'duration-below',
         category: 'duration',
         title: 'Recorded sleep below typical age range',
-        observation: `Based on entries with both bedtime and wake time, logged 24-hour sleep averaged ${avgHours} hours, compared with the typical ${minH}–${maxH} hour guidance range for ${baseline?.ageMonths ?? 24}-month toddlers. Consider reviewing bedtime timing or daytime rest if signs of tiredness appear.`,
+        observation: `Based on entries with complete sleep-onset/bedtime and wake time, logged 24-hour sleep averaged ${avgHours} hours, compared with the typical ${minH}–${maxH} hour guidance range for ${baseline?.ageMonths ?? 24}-month toddlers. Consider reviewing bedtime timing or daytime rest if signs of tiredness appear.`,
       });
     } else {
       insights.push({

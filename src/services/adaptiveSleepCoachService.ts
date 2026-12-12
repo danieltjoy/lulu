@@ -445,13 +445,31 @@ export async function generateAdaptiveSleepReview(
         ? ctx.patterns.last14Days
         : ctx.patterns.last7Days;
 
+  const backendLimitations: string[] = [];
+  if (targetSlice.insufficientReason) {
+    backendLimitations.push(targetSlice.insufficientReason);
+  }
+  if (targetSlice.napMissingCount > 0 && analysisWindow !== "last_7_days") {
+    backendLimitations.push(
+      `${targetSlice.napMissingCount} day(s) in this window had missing nap entries (not treated as skipped).`
+    );
+  }
+  for (const info of ctx.missingInformation) {
+    backendLimitations.push(info);
+  }
+  const backendDataQuality = {
+    sufficientData: targetSlice.sufficientData,
+    limitations: backendLimitations,
+  };
+
   // Immediate deterministic medical red-flag escalation gate (never sends routine sleep coaching)
   if (ctx.medicalPreScreen.hasUrgentRedFlag) {
     return {
       review: buildMedicalEscalationReview(
         ctx.profile.toddlerName,
         targetSlice.recordsAnalysed,
-        ctx.medicalPreScreen
+        ctx.medicalPreScreen,
+        backendDataQuality
       ),
       context: ctx,
       modelUsed: "deterministic_medical_guardrail",
@@ -521,7 +539,8 @@ export async function generateAdaptiveSleepReview(
       const validated = validateAndSanitizeAdaptiveReviewJson(
         parsedJson,
         targetSlice.recordsAnalysed,
-        ctx.medicalPreScreen
+        ctx.medicalPreScreen,
+        backendDataQuality
       );
       if (!validated.ok) {
         throw new Error(

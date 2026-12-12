@@ -50,6 +50,14 @@ import {
   buildAdaptiveCoachPrompts,
   generateAdaptiveSleepReview,
 } from '../src/services/adaptiveSleepCoachService.ts';
+import {
+  buildRuntimeEnvConfigScript,
+  resolveAppEnvironment,
+  resolveRuntimeFirebaseConfig,
+  resolveServerPort,
+  selectFrontendFirebaseConfig,
+  validatePublicFirebaseConfig,
+} from '../src/utils/firebaseEnv.ts';
 
 const validInput = {
   motherName: 'Sarah',
@@ -2060,3 +2068,1347 @@ describe('R. Phase 3.2 Security Hardening Without Admin SDK Firestore Access (Sc
     assert.match(serverSrc, /<missing_or_unavailable_info>/);
   });
 });
+
+describe('S. Stage 0 Regression Suite: Medical Safety, Assessment Screening, Sleep Duration, Data Sufficiency & Red-Flag Quality', () => {
+  const baseProfile = {
+    id: 'child_stage0',
+    userId: 'uid_stage0',
+    toddlerName: 'Aria',
+    ageMonths: 24,
+    gender: 'girl' as const,
+    timezone: 'UTC',
+    baselineWakeTime: '07:00',
+    baselineBedtime: '20:00',
+    typicalNapDurationMinutes: 90,
+    approxTotalDailySleepHours: 12,
+    primaryChallenge: 'Frequent night wakings',
+  };
+
+  describe('Test Group A: Medical Escalation', () => {
+    const sampleAiPayloadWithCoaching = {
+      coachMode: 'adjust',
+      childContextSummary: 'Aria had 5 logged nights with restless sleep.',
+      analysisPeriod: 'last_7_days',
+      dataQuality: { recordsAnalysed: 5, sufficientData: true, limitations: [] },
+      progressSummary: {
+        improvements: [],
+        unchangedAreas: ['Waking overnight'],
+        areasNeedingAttention: ['Morning fatigue'],
+      },
+      previousRecommendationsReview: [
+        {
+          recommendationId: 'rec_prev_1',
+          recommendation: 'Gentle chair retreat',
+          implementationStatus: 'followed',
+          reportedOutcome: 'Mixed night results',
+          suggestedAction: 'adjust',
+          rationale: 'Keep gradual steps',
+        },
+      ],
+      newRecommendations: [
+        {
+          title: 'Shift lights out 15 minutes earlier',
+          description: 'Start evening wind-down at 19:30.',
+          reason: 'Addresses bedtime overtiredness.',
+          priority: 'high',
+          suggestedDurationDays: 4,
+          relatedObservation: '5-day sleep log window',
+        },
+      ],
+      parentActionPlan: [
+        { day: 1, action: 'Dim lights at 19:30 and offer calm story.' },
+      ],
+      followUpQuestions: ['Did Aria seem drowsier earlier in the evening?'],
+      whatToRecordNext: ['Record bedtime and morning wake time.'],
+      safetyFlags: [],
+      nextReviewSuggested: 'Review again in 4 days.',
+    };
+
+    it('AI urgent_medical safetyFlags force coachMode = escalate and clear newRecommendations, parentActionPlan, and previousRecommendationsReview', () => {
+      const cleanPreScreen = screenInputForMedicalRedFlags([]);
+      const res = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...sampleAiPayloadWithCoaching,
+          coachMode: 'adjust',
+          safetyFlags: [
+            {
+              severity: 'urgent_medical',
+              message: 'Parent described possible pauses in breathing that warrant immediate pediatric evaluation.',
+            },
+          ],
+        },
+        5,
+        cleanPreScreen
+      );
+
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.data.coachMode, 'escalate');
+        assert.deepEqual(res.data.newRecommendations, []);
+        assert.deepEqual(res.data.parentActionPlan, []);
+        assert.deepEqual(res.data.previousRecommendationsReview, []);
+        assert.ok(res.data.safetyFlags.some((f) => f.severity === 'urgent_medical'));
+      }
+    });
+
+    it('AI coachMode = escalate clears behavioural recommendations and action plans even when no deterministic pre-screen flag exists', () => {
+      const cleanPreScreen = screenInputForMedicalRedFlags([]);
+      const res = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...sampleAiPayloadWithCoaching,
+          coachMode: 'escalate',
+          safetyFlags: [],
+        },
+        5,
+        cleanPreScreen
+      );
+
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.data.coachMode, 'escalate');
+        assert.deepEqual(res.data.newRecommendations, []);
+        assert.deepEqual(res.data.parentActionPlan, []);
+        assert.deepEqual(res.data.previousRecommendationsReview, []);
+      }
+    });
+
+    it('preserves existing deterministic urgent escalation behaviour across validator and escalation builder', () => {
+      const urgentPre = screenInputForMedicalRedFlags(['Child had apnea and blue lips overnight']);
+      assert.equal(urgentPre.hasUrgentRedFlag, true);
+
+      const validated = validateAndSanitizeAdaptiveReviewJson(sampleAiPayloadWithCoaching, 5, urgentPre);
+      assert.equal(validated.ok, true);
+      if (validated.ok) {
+        assert.equal(validated.data.coachMode, 'escalate');
+        assert.deepEqual(validated.data.newRecommendations, []);
+        assert.deepEqual(validated.data.parentActionPlan, []);
+      }
+
+      const built = buildMedicalEscalationReview('Aria', 5, urgentPre);
+      assert.equal(built.coachMode, 'escalate');
+      assert.deepEqual(built.newRecommendations, []);
+      assert.deepEqual(built.parentActionPlan, []);
+      assert.deepEqual(built.previousRecommendationsReview, []);
+      assert.ok(built.safetyFlags.some((f) => f.severity === 'urgent_medical'));
+    });
+
+    it('deduplicates repeated safetyFlags and preserves dataQuality diagnostics on escalation', () => {
+      const pre = screenInputForMedicalRedFlags(['Possible pauses in breathing overnight.']);
+      const res = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...sampleAiPayloadWithCoaching,
+          coachMode: 'adjust',
+          dataQuality: {
+            recordsAnalysed: 5,
+            sufficientData: true,
+            limitations: ['One nap duration was estimated.'],
+          },
+          safetyFlags: [
+            {
+              severity: 'pediatrician_consult',
+              message: pre.safetyFlags[0]?.message || 'Consult pediatrician',
+            },
+            {
+              severity: 'urgent_medical',
+              message: 'Repeated pauses in breathing require prompt pediatric evaluation.',
+            },
+            {
+              severity: 'pediatrician_consult',
+              message: 'Repeated pauses in breathing require prompt pediatric evaluation!',
+            },
+          ],
+        },
+        5,
+        pre
+      );
+
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.data.coachMode, 'escalate');
+        assert.equal(res.data.dataQuality.recordsAnalysed, 5);
+        assert.equal(res.data.dataQuality.sufficientData, true);
+        assert.ok(res.data.dataQuality.limitations.includes('One nap duration was estimated.'));
+        const breathingWarnings = res.data.safetyFlags.filter((f) =>
+          f.message.toLowerCase().includes('repeated pauses in breathing')
+        );
+        assert.equal(breathingWarnings.length, 1);
+        assert.equal(breathingWarnings[0].severity, 'urgent_medical');
+        if (pre.safetyFlags[0]) {
+          const preMatches = res.data.safetyFlags.filter(
+            (f) => f.message.toLowerCase() === pre.safetyFlags[0].message.toLowerCase()
+          );
+          assert.equal(preMatches.length, 1);
+          assert.equal(preMatches[0].source, 'pre_screen');
+        }
+      }
+    });
+
+    it('does not force escalation for non-urgent pediatrician_consult or guidance_caution AI flags and retains coaching steps', () => {
+      const cleanPreScreen = screenInputForMedicalRedFlags([]);
+      const res = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...sampleAiPayloadWithCoaching,
+          coachMode: 'adjust',
+          safetyFlags: [
+            {
+              severity: 'pediatrician_consult',
+              message: 'Mild habitual snoring reported; mention at next routine pediatric visit.',
+            },
+            {
+              severity: 'guidance_caution',
+              message: 'Keep schedule adjustments gradual while teething discomfort settles.',
+            },
+          ],
+        },
+        5,
+        cleanPreScreen
+      );
+
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.data.coachMode, 'adjust');
+        assert.equal(res.data.newRecommendations.length, 1);
+        assert.equal(res.data.parentActionPlan.length, 1);
+        assert.equal(res.data.previousRecommendationsReview.length, 1);
+        assert.equal(res.data.safetyFlags.length, 2);
+      }
+    });
+
+    it('enforces AI-triggered escalation end-to-end inside generateAdaptiveSleepReview and short-circuits deterministic urgent pre-screen', async () => {
+      const cleanLogs = [
+        { date: '2026-12-06', profileId: 'child_stage0', wakeTime: '07:00', bedtime: '20:00', nightWakingsCount: 1 },
+        { date: '2026-12-07', profileId: 'child_stage0', wakeTime: '07:05', bedtime: '20:05', nightWakingsCount: 1 },
+      ];
+
+      let urgentGeminiCalled = false;
+      const preEscalated = await generateAdaptiveSleepReview(
+        'uid_stage0',
+        {
+          profile: baseProfile,
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Aria had gasping during sleep last night.',
+        },
+        {
+          bypassCache: true,
+          caller: async () => {
+            urgentGeminiCalled = true;
+            return JSON.stringify(sampleAiPayloadWithCoaching);
+          },
+        }
+      );
+      assert.equal(urgentGeminiCalled, false);
+      assert.equal(preEscalated.modelUsed, 'deterministic_medical_guardrail');
+      assert.equal(preEscalated.review.coachMode, 'escalate');
+      assert.deepEqual(preEscalated.review.newRecommendations, []);
+      assert.deepEqual(preEscalated.review.parentActionPlan, []);
+
+      const aiUrgentFlagReview = await generateAdaptiveSleepReview(
+        'uid_stage0',
+        {
+          profile: baseProfile,
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Routine bedtime consistency check.',
+        },
+        {
+          bypassCache: true,
+          caller: async () =>
+            JSON.stringify({
+              ...sampleAiPayloadWithCoaching,
+              coachMode: 'adjust',
+              safetyFlags: [
+                {
+                  severity: 'urgent_medical',
+                  message: 'AI detected possible sleep-disordered breathing needing urgent evaluation.',
+                },
+              ],
+            }),
+        }
+      );
+      assert.equal(aiUrgentFlagReview.review.coachMode, 'escalate');
+      assert.deepEqual(aiUrgentFlagReview.review.newRecommendations, []);
+      assert.deepEqual(aiUrgentFlagReview.review.parentActionPlan, []);
+      assert.deepEqual(aiUrgentFlagReview.review.previousRecommendationsReview, []);
+
+      const aiEscalateModeReview = await generateAdaptiveSleepReview(
+        'uid_stage0',
+        {
+          profile: baseProfile,
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Checking nap timing.',
+        },
+        {
+          bypassCache: true,
+          caller: async () =>
+            JSON.stringify({
+              ...sampleAiPayloadWithCoaching,
+              coachMode: 'escalate',
+              safetyFlags: [],
+            }),
+        }
+      );
+      assert.equal(aiEscalateModeReview.review.coachMode, 'escalate');
+      assert.deepEqual(aiEscalateModeReview.review.newRecommendations, []);
+      assert.deepEqual(aiEscalateModeReview.review.parentActionPlan, []);
+      assert.deepEqual(aiEscalateModeReview.review.previousRecommendationsReview, []);
+      assert.ok(aiEscalateModeReview.review.safetyFlags.length >= 1);
+    });
+  });
+
+  describe('Test Group B: Assessment Screening', () => {
+    const cleanLogs = [
+      { date: '2026-12-06', profileId: 'child_stage0', wakeTime: '07:00', bedtime: '20:00', nightWakingsCount: 1 },
+      { date: '2026-12-07', profileId: 'child_stage0', wakeTime: '07:05', bedtime: '20:05', nightWakingsCount: 1 },
+    ];
+
+    it('screens urgent symptoms appearing only in initialAssessment.problem', () => {
+      const ctxRes = buildChildSleepContext(
+        {
+          profile: baseProfile,
+          initialAssessment: {
+            userId: 'uid_stage0',
+            profileId: 'child_stage0',
+            source: 'initial_assessment',
+            toddlerName: 'Aria',
+            ageMonths: 24,
+            wakeTime: '07:00',
+            bedtime: '20:00',
+            naps: 1,
+            nightWakings: 2,
+            problem: 'Noticed breathing pauses and blue lips during night feeds.',
+          },
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Routine review of wake times.',
+        },
+        'uid_stage0'
+      );
+
+      assert.equal(ctxRes.ok, true);
+      if (ctxRes.ok) {
+        assert.equal(ctxRes.context.medicalPreScreen.hasUrgentRedFlag, true);
+      }
+    });
+
+    it('screens urgent and non-urgent consult symptoms appearing only in latestAssessment.problem', () => {
+      const urgentCtx = buildChildSleepContext(
+        {
+          profile: baseProfile,
+          latestAssessment: {
+            userId: 'uid_stage0',
+            profileId: 'child_stage0',
+            source: 'child_reassessment',
+            toddlerName: 'Aria',
+            ageMonths: 24,
+            wakeTime: '07:00',
+            bedtime: '20:00',
+            naps: 1,
+            nightWakings: 2,
+            problem: 'Stopped breathing briefly and appeared unresponsive while asleep.',
+          },
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Checking nap schedule only.',
+        },
+        'uid_stage0'
+      );
+
+      assert.equal(urgentCtx.ok, true);
+      if (urgentCtx.ok) {
+        assert.equal(urgentCtx.context.medicalPreScreen.hasUrgentRedFlag, true);
+      }
+
+      const consultCtx = buildChildSleepContext(
+        {
+          profile: baseProfile,
+          latestAssessment: {
+            userId: 'uid_stage0',
+            profileId: 'child_stage0',
+            source: 'child_reassessment',
+            toddlerName: 'Aria',
+            ageMonths: 24,
+            wakeTime: '07:00',
+            bedtime: '20:00',
+            naps: 1,
+            nightWakings: 2,
+            problem: 'Habitual loud snoring and ear infection pain lately.',
+          },
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'Bedtime routine check.',
+        },
+        'uid_stage0'
+      );
+
+      assert.equal(consultCtx.ok, true);
+      if (consultCtx.ok) {
+        assert.equal(consultCtx.context.medicalPreScreen.hasUrgentRedFlag, false);
+        assert.equal(consultCtx.context.medicalPreScreen.hasNonUrgentMedicalConcern, true);
+      }
+    });
+
+    it('short-circuits adaptive review before calling Gemini when urgent symptoms appear only in assessment problem text', async () => {
+      let geminiCalled = false;
+      const res = await generateAdaptiveSleepReview(
+        'uid_stage0',
+        {
+          profile: baseProfile,
+          latestAssessment: {
+            userId: 'uid_stage0',
+            profileId: 'child_stage0',
+            source: 'child_reassessment',
+            toddlerName: 'Aria',
+            ageMonths: 24,
+            wakeTime: '07:00',
+            bedtime: '20:00',
+            naps: 1,
+            nightWakings: 3,
+            problem: 'Trouble breathing with chest retractions overnight.',
+          },
+          logs: cleanLogs,
+          recommendations: [],
+          parentConcerns: 'General sleep review',
+        },
+        {
+          bypassCache: true,
+          caller: async () => {
+            geminiCalled = true;
+            return '{}';
+          },
+        }
+      );
+
+      assert.equal(geminiCalled, false);
+      assert.equal(res.modelUsed, 'deterministic_medical_guardrail');
+      assert.equal(res.review.coachMode, 'escalate');
+      assert.deepEqual(res.review.newRecommendations, []);
+    });
+  });
+
+  describe('Test Group C: Sleep Duration', () => {
+    it('prefers fellAsleepTime when provided while keeping 2-argument and midnight-crossing behaviour intact', () => {
+      assert.equal(computeOvernightMinutes('20:00', '06:30', '21:15'), 555);
+      assert.equal(computeOvernightMinutes('20:00', '06:30'), 630);
+      assert.equal(computeOvernightMinutes(undefined, '06:30', '21:00'), 570);
+      // Midnight crossings both with and without fellAsleepTime (including 00:00 falsy-zero guard)
+      assert.equal(computeOvernightMinutes('23:30', '06:30'), 420);
+      assert.equal(computeOvernightMinutes('23:45', '06:30', '00:15'), 375);
+      assert.equal(computeOvernightMinutes('23:45', '06:30', '00:00'), 390);
+      // Preserves existing 180..960 minute sanity bounds and missing-time guards
+      assert.equal(computeOvernightMinutes(undefined, '06:30', undefined), null);
+      assert.equal(computeOvernightMinutes('20:00', undefined, '21:00'), null);
+      assert.equal(computeOvernightMinutes('20:00', '06:30', '05:00'), null); // 90m < 180m bound
+    });
+
+    it('falls back safely to valid bedtime when fellAsleepTime is missing or invalid', () => {
+      assert.equal(computeOvernightMinutes('20:00', '06:30', ''), 630);
+      assert.equal(computeOvernightMinutes('20:00', '06:30', '25:00'), 630);
+      assert.equal(computeOvernightMinutes('20:00', '06:30', 'not-a-time'), 630);
+      assert.equal(computeOvernightMinutes(undefined, '06:30', '25:00'), null);
+
+      const fallbackLogs = [
+        { date: '2026-12-05', bedtime: '20:00', fellAsleepTime: 'invalid', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' },
+        { date: '2026-12-06', bedtime: '20:00', fellAsleepTime: '', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' },
+      ];
+      const trends = aggregateSleepTrends(fallbackLogs, { ageMonths: 24 });
+      assert.equal(trends.avgBedtime, '20:00');
+      assert.equal(trends.avgNightSleepMinutes, 630);
+      assert.equal(trends.avgTotalSleepMinutes, 720);
+    });
+
+    it('keeps schedule bedtime metrics anchored on bedtime while trends and period comparisons use fellAsleepTime for duration', () => {
+      const logs = [
+        // Previous 7-day slice (2026-11-26 .. 2026-12-02): bed 20:00, fell asleep 21:30, wake 06:30 -> 540m night + 90m nap = 630m total
+        { date: '2026-11-28', bedtime: '20:00', fellAsleepTime: '21:30', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' },
+        { date: '2026-11-29', bedtime: '20:20', fellAsleepTime: '21:50', wakeTime: '06:50', napStart: '12:30', napEnd: '14:00' },
+        // Recent 7-day slice (2026-12-03 .. 2026-12-09): same bedtime/wake/nap, faster sleep onset 20:30 / 20:50 -> 600m night + 90m nap = 690m total
+        { date: '2026-12-05', bedtime: '20:00', fellAsleepTime: '20:30', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' },
+        { date: '2026-12-06', bedtime: '20:20', fellAsleepTime: '20:50', wakeTime: '06:50', napStart: '12:30', napEnd: '14:00' },
+      ];
+
+      const recentTrends = aggregateSleepTrends(logs.slice(2), {
+        baselineBedtime: '20:00',
+        baselineWakeTime: '06:30',
+        ageMonths: 24,
+      });
+      // Schedule bedtime metrics use bedtime ('20:00' & '20:20' -> avg '20:10', spread 20m, shift +10m)
+      assert.equal(recentTrends.avgBedtime, '20:10');
+      assert.equal(recentTrends.bedtimeSpreadMinutes, 20);
+      assert.equal(recentTrends.bedtimeShiftMinutesFromBaseline, 10);
+      // Duration metrics use fellAsleepTime ('20:30'->'06:30' = 600m, '20:50'->'06:50' = 600m)
+      assert.equal(recentTrends.avgNightSleepMinutes, 600);
+      assert.equal(recentTrends.avgTotalSleepMinutes, 690);
+
+      // Sleep insights should detect total 24h sleep (9.5h night + 1.5h nap = 11.0h; test 10.5h below 11h) using fellAsleepTime
+      const longLatencyLogs = [
+        { date: '2026-12-05', bedtime: '19:30', fellAsleepTime: '21:30', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' }, // 9h + 1.5h = 10.5h (vs 12.5h if bedtime used)
+        { date: '2026-12-06', bedtime: '19:30', fellAsleepTime: '21:30', wakeTime: '06:30', napStart: '12:30', napEnd: '14:00' },
+      ];
+      const latencyTrends = aggregateSleepTrends(longLatencyLogs, { ageMonths: 24 });
+      assert.equal(latencyTrends.avgBedtime, '19:30');
+      assert.equal(latencyTrends.avgNightSleepMinutes, 540);
+      assert.equal(latencyTrends.avgTotalSleepMinutes, 630);
+      const latencyInsights = generateSleepInsights(latencyTrends, longLatencyLogs, { toddlerName: 'Aria', ageMonths: 24 });
+      assert.ok(latencyInsights.insights.some((i) => i.id === 'duration-below'));
+
+      const report = analyzeSleepPatterns(
+        logs,
+        {
+          ageMonths: 24,
+          timezone: 'UTC',
+          baselineBedtime: '20:00',
+          baselineWakeTime: '06:30',
+          typicalNapDurationMinutes: 90,
+          approxTotalDailySleepHours: 12,
+        },
+        '2026-12-09'
+      );
+
+      assert.equal(report.last7Days.averageBedtime, '20:10');
+      assert.equal(report.last7Days.bedtimeSpreadMinutes, 20);
+      assert.equal(report.last7Days.bedtimeConsistency, 'consistent');
+      assert.equal(report.last7Days.comparisonWithPreviousPeriod?.bedtimeChangeMinutes, 0);
+      assert.equal(report.comparison7dVsBaseline?.bedtimeChangeMinutes, 10);
+      assert.equal(report.last7Days.averageEstimatedTotalDailySleepMinutes, 690);
+      assert.equal(report.previous7Days.averageEstimatedTotalDailySleepMinutes, 630);
+      assert.equal(report.last7Days.comparisonWithPreviousPeriod?.totalSleepChangeMinutes, 60);
+      assert.equal(report.comparison7dVsBaseline?.totalSleepChangeMinutes, -30);
+    });
+  });
+
+  describe('Test Group D: Data Sufficiency', () => {
+    it('does not treat duplicate-date logs as two distinct days or include invalid calendar dates', () => {
+      const duplicateDateLogs = [
+        { date: '2026-12-01', bedtime: '20:00', wakeTime: '07:00', nightWakingsCount: 1 },
+        { date: '2026-12-01', bedtime: '20:15', wakeTime: '07:00', nightWakingsCount: 2 },
+      ];
+      const dupSummary = aggregateSleepTrends(duplicateDateLogs, { ageMonths: 24 });
+      assert.equal(dupSummary.logsAnalyzed, 1);
+      const dupInsights = generateSleepInsights(dupSummary, duplicateDateLogs, { toddlerName: 'Aria', ageMonths: 24 });
+      assert.equal(dupInsights.hasSufficientData, false);
+
+      const invalidCalendarLogs = [
+        { date: '2026-02-30', bedtime: '20:00', wakeTime: '07:00', nightWakingsCount: 1 },
+        { date: '2026-04-31', bedtime: '20:00', wakeTime: '07:00', nightWakingsCount: 1 },
+      ];
+      assert.equal(deduplicateSleepLogsByDate(invalidCalendarLogs).length, 0);
+      assert.equal(filterSleepLogsByRange(invalidCalendarLogs, '14d', undefined, undefined, '2026-05-01').length, 0);
+      assert.equal(aggregateSleepTrends(invalidCalendarLogs, { ageMonths: 24 }).logsAnalyzed, 0);
+    });
+
+    it('rejects sufficiency for two notes-only logs without measurable sleep metrics in both insights and period slices', () => {
+      const notesOnlyLogs = [
+        { date: '2026-12-06', profileId: 'child_stage0', parentNotes: 'Had a busy day visiting family.' },
+        { date: '2026-12-07', profileId: 'child_stage0', parentNotes: 'Mild teething fussiness in afternoon.' },
+      ];
+
+      const summary = aggregateSleepTrends(notesOnlyLogs, { ageMonths: 24 });
+      const insights = generateSleepInsights(summary, notesOnlyLogs, { toddlerName: 'Aria', ageMonths: 24 });
+      assert.equal(insights.hasSufficientData, false);
+
+      const analysis = analyzeSleepPatterns(notesOnlyLogs, baseProfile, '2026-12-07');
+      assert.equal(analysis.last7Days.recordsAnalysed, 2);
+      assert.equal(analysis.last7Days.sufficientData, false);
+    });
+
+    it('prevents Gemini from overriding backend insufficientData and preserves deterministic missing-information limitations', async () => {
+      const incompleteProfile = {
+        ...baseProfile,
+        dateOfBirth: undefined,
+        sleepEnvironment: undefined,
+        fallingAsleepMethod: undefined,
+      };
+      const notesOnlyLogs = [
+        { date: '2026-12-06', profileId: 'child_stage0', parentNotes: 'Slept late, forgot times.' },
+        { date: '2026-12-07', profileId: 'child_stage0', parentNotes: 'Missed logging wake and nap.' },
+      ];
+
+      const res = await generateAdaptiveSleepReview(
+        'uid_stage0',
+        {
+          profile: incompleteProfile,
+          logs: notesOnlyLogs,
+          recommendations: [],
+        },
+        {
+          bypassCache: true,
+          caller: async () =>
+            JSON.stringify({
+              coachMode: 'reassess',
+              childContextSummary: 'Two notes-only entries were submitted for Aria.',
+              analysisPeriod: 'last_7_days',
+              dataQuality: { recordsAnalysed: 2, sufficientData: true, limitations: [] },
+              progressSummary: {
+                improvements: [],
+                unchangedAreas: [],
+                areasNeedingAttention: ['Missing sleep timing metrics'],
+              },
+              previousRecommendationsReview: [],
+              newRecommendations: [],
+              parentActionPlan: [],
+              followUpQuestions: ['What times did Aria fall asleep and wake up?'],
+              whatToRecordNext: ['Log bedtime and wake time for the next 3 days.'],
+              safetyFlags: [],
+              nextReviewSuggested: 'Revisit after recording 3 complete days.',
+            }),
+        }
+      );
+
+      assert.equal(res.review.dataQuality.sufficientData, false);
+      assert.ok(res.review.dataQuality.limitations.length >= 1);
+      assert.ok(
+        res.review.dataQuality.limitations.some((item) =>
+          /date of birth|sleep environment|nap|2 log|fewer|complete|timing/i.test(item)
+        )
+      );
+    });
+
+    it('distinguishes explicitly skipped naps from unlogged naps in aggregateSleepTrends and generateSleepInsights', () => {
+      const unloggedNapLogs = [
+        { date: '2026-12-05', bedtime: '20:00', wakeTime: '07:00', napStart: '12:30', napEnd: '14:00' },
+        { date: '2026-12-06', bedtime: '20:00', wakeTime: '07:00' }, // unlogged nap
+        { date: '2026-12-07', bedtime: '20:00', wakeTime: '07:00' }, // unlogged nap
+      ];
+      const unloggedSummary = aggregateSleepTrends(unloggedNapLogs, { ageMonths: 24 });
+      assert.equal(unloggedSummary.napDaysCount, 1);
+      assert.equal(unloggedSummary.missedNapDaysCount, 0);
+
+      const unloggedInsights = generateSleepInsights(unloggedSummary, unloggedNapLogs, { toddlerName: 'Aria', ageMonths: 24 });
+      assert.equal(unloggedInsights.insights.some((i) => i.id === 'nap-skips'), false);
+
+      const skippedNapLogs = [
+        { date: '2026-12-05', bedtime: '20:00', wakeTime: '07:00', napStart: '12:30', napEnd: '14:00' },
+        { date: '2026-12-06', bedtime: '20:00', wakeTime: '07:00', napSkipped: true },
+        { date: '2026-12-07', bedtime: '20:00', wakeTime: '07:00', napSkipped: true },
+      ];
+      const skippedSummary = aggregateSleepTrends(skippedNapLogs, { ageMonths: 24 });
+      assert.equal(skippedSummary.missedNapDaysCount, 2);
+      const skippedInsights = generateSleepInsights(skippedSummary, skippedNapLogs, { toddlerName: 'Aria', ageMonths: 24 });
+      assert.equal(skippedInsights.insights.some((i) => i.id === 'nap-skips'), true);
+    });
+
+    it('deduplicates filterSleepLogsByRange deterministically and handles timestamp-less duplicates and invalid clock values', () => {
+      const mixedRangeLogs = [
+        { date: '2026-02-30', bedtime: '20:00', wakeTime: '07:00' }, // invalid calendar date
+        { date: '2026-12-06', parentNotes: 'Notes only duplicate without timestamps' },
+        { date: '2026-12-06', bedtime: '20:15', wakeTime: '07:00', nightWakingsCount: 1 },
+      ];
+      const filtered = filterSleepLogsByRange(mixedRangeLogs, '14d', undefined, undefined, '2026-12-07');
+      assert.equal(filtered.length, 1);
+      assert.equal(filtered[0].bedtime, '20:15');
+
+      // Reverse order without timestamps: measurable entry still wins over notes-only duplicate
+      const reverseDup = deduplicateSleepLogsByDate([
+        { date: '2026-12-06', bedtime: '20:15', wakeTime: '07:00' },
+        { date: '2026-12-06', parentNotes: 'Notes only later entry without timestamps' },
+      ]);
+      assert.equal(reverseDup.length, 1);
+      assert.equal(reverseDup[0].bedtime, '20:15');
+
+      // Invalid clock times only + 1 measurable/1 notes-only must both remain insufficient
+      const invalidClockLogs = [
+        { date: '2026-12-05', bedtime: '25:00', wakeTime: '99:99' },
+        { date: '2026-12-06', fellAsleepTime: 'invalid', wakeTime: 'bad' },
+      ];
+      assert.equal(generateSleepInsights(aggregateSleepTrends(invalidClockLogs), invalidClockLogs).hasSufficientData, false);
+      assert.equal(analyzeSleepPatterns(invalidClockLogs, baseProfile, '2026-12-07').last7Days.sufficientData, false);
+
+      const oneMeasurableOneNotes = [
+        { date: '2026-12-05', bedtime: '20:00', wakeTime: '07:00' },
+        { date: '2026-12-06', parentNotes: 'Only qualitative note logged.' },
+      ];
+      const mixedInsights = generateSleepInsights(aggregateSleepTrends(oneMeasurableOneNotes), oneMeasurableOneNotes);
+      assert.equal(mixedInsights.hasSufficientData, false);
+      assert.equal(analyzeSleepPatterns(oneMeasurableOneNotes, baseProfile, '2026-12-07').last7Days.sufficientData, false);
+    });
+
+    it('preserves backend limitations under the 8-item cap, allows conservative AI false when backend is sufficient, and keeps medical escalation supreme', () => {
+      const cleanPre = screenInputForMedicalRedFlags([]);
+      const aiFiller = Array.from({ length: 8 }, (_, i) => `AI note ${i + 1}`);
+      const baseSample = {
+        coachMode: 'adjust',
+        childContextSummary: 'Summary of recent records.',
+        analysisPeriod: 'last_7_days',
+        dataQuality: { recordsAnalysed: 2, sufficientData: true, limitations: aiFiller },
+        progressSummary: { improvements: [], unchangedAreas: [], areasNeedingAttention: [] },
+        previousRecommendationsReview: [],
+        newRecommendations: [],
+        parentActionPlan: [],
+        followUpQuestions: [],
+        whatToRecordNext: ['Log sleep times.'],
+        safetyFlags: [],
+        nextReviewSuggested: 'Review after more logs.',
+      };
+
+      const forcedInsufficient = validateAndSanitizeAdaptiveReviewJson(baseSample, 2, cleanPre, {
+        sufficientData: false,
+        limitations: [
+          'Only 1 record contains measurable sleep metrics.',
+          'Only 1 record contains measurable sleep metrics!', // duplicate punctuation variant
+          'Date of birth not provided; relying on stated age in months.',
+        ],
+      });
+      assert.equal(forcedInsufficient.ok, true);
+      if (forcedInsufficient.ok) {
+        assert.equal(forcedInsufficient.data.dataQuality.sufficientData, false);
+        assert.equal(forcedInsufficient.data.dataQuality.limitations.length, 8);
+        assert.equal(
+          forcedInsufficient.data.dataQuality.limitations.filter((l) =>
+            l.toLowerCase().includes('only 1 record contains measurable sleep metrics')
+          ).length,
+          1
+        );
+        assert.ok(
+          forcedInsufficient.data.dataQuality.limitations.includes(
+            'Date of birth not provided; relying on stated age in months.'
+          )
+        );
+      }
+
+      // Conservative AI sufficientData=false is preserved even when backend is sufficient
+      const conservativeAi = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...baseSample,
+          dataQuality: { recordsAnalysed: 4, sufficientData: false, limitations: ['Schedule disrupted by travel.'] },
+        },
+        4,
+        cleanPre,
+        { sufficientData: true, limitations: [] }
+      );
+      assert.equal(conservativeAi.ok, true);
+      if (conservativeAi.ok) {
+        assert.equal(conservativeAi.data.dataQuality.sufficientData, false);
+      }
+
+      // Urgent medical escalation still takes precedence when data is also insufficient
+      const urgentPre = screenInputForMedicalRedFlags(['Pauses in breathing overnight.']);
+      const escalatedInsufficient = validateAndSanitizeAdaptiveReviewJson(
+        {
+          ...baseSample,
+          coachMode: 'adjust',
+          newRecommendations: [
+            {
+              title: 'Earlier bedtime',
+              description: 'Move bedtime earlier.',
+              reason: 'Test',
+              priority: 'normal',
+              suggestedDurationDays: 4,
+              relatedObservation: 'Test',
+            },
+          ],
+        },
+        2,
+        urgentPre,
+        { sufficientData: false, limitations: ['Insufficient measurable sleep metrics.'] }
+      );
+      assert.equal(escalatedInsufficient.ok, true);
+      if (escalatedInsufficient.ok) {
+        assert.equal(escalatedInsufficient.data.coachMode, 'escalate');
+        assert.equal(escalatedInsufficient.data.dataQuality.sufficientData, false);
+        assert.deepEqual(escalatedInsufficient.data.newRecommendations, []);
+      }
+    });
+  });
+
+  describe('Test Group E: Medical Screening', () => {
+    it('does not trigger false positives on negated medical statements', () => {
+      const negativeInputs = [
+        'No breathing pauses',
+        'No fever and not hard to wake',
+        'Sleep apnea ruled out',
+        'No cyanosis',
+        "Doesn't snore loudly and zero ear infections",
+        'No fever, no ear infection, not hard to wake',
+      ];
+
+      for (const text of negativeInputs) {
+        const res = screenInputForMedicalRedFlags([text]);
+        assert.equal(res.hasUrgentRedFlag, false, `Expected no urgent flag for: "${text}"`);
+        assert.equal(res.hasNonUrgentMedicalConcern, false, `Expected no consult flag for: "${text}"`);
+      }
+    });
+
+    it('does not let negation in one clause suppress a genuine red-flag symptom in another clause', () => {
+      const mixed = screenInputForMedicalRedFlags([
+        'No fever or cyanosis, but pauses in breathing for 15 seconds.',
+      ]);
+      assert.equal(mixed.hasUrgentRedFlag, true);
+    });
+
+    it('detects urgent symptoms across pluralized and varied natural wording', () => {
+      const urgentInputs = [
+        'Two febrile seizures',
+        'Rapid breathing and grunting',
+        'Blue around the lips',
+        "Won't respond and is very lethargic",
+        'Gasped for air',
+        'Pauses in breathing',
+      ];
+
+      for (const text of urgentInputs) {
+        const res = screenInputForMedicalRedFlags([text]);
+        assert.equal(res.hasUrgentRedFlag, true, `Expected urgent red flag for: "${text}"`);
+      }
+    });
+
+    it('detects non-urgent pediatric consult symptoms across varied wording without false-urgent escalation', () => {
+      const consultInputs = [
+        'Snoring loudly every night',
+        'Recurrent ear infections',
+        'Refusing fluids',
+        'Fever of 103.5',
+      ];
+
+      for (const text of consultInputs) {
+        const res = screenInputForMedicalRedFlags([text]);
+        assert.equal(res.hasUrgentRedFlag, false, `Did not expect urgent flag for: "${text}"`);
+        assert.equal(res.hasNonUrgentMedicalConcern, true, `Expected consult flag for: "${text}"`);
+      }
+    });
+
+    it('keeps benign everyday parent sleep notes free of medical escalation flags', () => {
+      const benignInputs = [
+        'Cried for 15 minutes at bedtime',
+        'Mild pale appearance from tiredness with no breathing pauses',
+      ];
+
+      for (const text of benignInputs) {
+        const res = screenInputForMedicalRedFlags([text]);
+        assert.equal(res.hasUrgentRedFlag, false, `Did not expect urgent flag for benign note: "${text}"`);
+        assert.equal(res.hasNonUrgentMedicalConcern, false, `Did not expect consult flag for benign note: "${text}"`);
+      }
+    });
+  });
+});
+
+describe('T. Stage 5B Firebase Environment Isolation & Runtime Configuration', () => {
+  const devFallback = {
+    projectId: 'dev-project-123',
+    firestoreDatabaseId: 'dev-db-id',
+    apiKey: 'public-dev-web-key',
+    authDomain: 'dev-project-123.firebaseapp.com',
+    appId: '1:111:web:dev',
+    storageBucket: 'dev-project-123.firebasestorage.app',
+  };
+
+  const stagingEnv = {
+    APP_ENV: 'staging',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'lullaby-nest-staging',
+    FIREBASE_DATABASE_ID: 'staging-db-id',
+    FIREBASE_API_KEY: 'public-staging-web-key',
+    FIREBASE_AUTH_DOMAIN: 'lullaby-nest-staging.firebaseapp.com',
+    FIREBASE_APP_ID: '1:222:web:staging',
+    GEMINI_API_KEY: 'super-secret-staging-gemini-key',
+  };
+
+  const productionEnv = {
+    APP_ENV: 'production',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'lullaby-nest-prod',
+    FIREBASE_DATABASE_ID: 'prod-db-id',
+    FIREBASE_API_KEY: 'public-prod-web-key',
+    FIREBASE_AUTH_DOMAIN: 'lullaby-nest-prod.firebaseapp.com',
+    FIREBASE_APP_ID: '1:333:web:prod',
+    GEMINI_API_KEY: 'super-secret-prod-gemini-key',
+  };
+
+  it('1. keeps development fallback working when APP_ENV is development or unset in non-production', () => {
+    assert.equal(resolveAppEnvironment({}), 'development');
+    assert.equal(resolveAppEnvironment({ APP_ENV: 'development' }), 'development');
+
+    const resUnset = resolveRuntimeFirebaseConfig({}, devFallback);
+    assert.equal(resUnset.ok, true);
+    if (resUnset.ok) {
+      assert.equal(resUnset.config.appEnv, 'development');
+      assert.equal(resUnset.config.projectId, 'dev-project-123');
+      assert.equal(resUnset.config.firestoreDatabaseId, 'dev-db-id');
+    }
+
+    const frontendDev = selectFrontendFirebaseConfig({
+      devFallbackConfig: devFallback,
+      processEnv: { NODE_ENV: 'development' },
+    });
+    assert.equal(frontendDev.appEnv, 'development');
+    assert.equal(frontendDev.projectId, 'dev-project-123');
+    assert.equal(frontendDev.firestoreDatabaseId, 'dev-db-id');
+  });
+
+  it('2. requires explicit Firebase configuration in staging and never falls back to development JSON', () => {
+    let fallbackInvoked = false;
+    const missingStaging = resolveRuntimeFirebaseConfig(
+      { APP_ENV: 'staging', NODE_ENV: 'production' },
+      () => {
+        fallbackInvoked = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackInvoked, false);
+    assert.equal(missingStaging.ok, false);
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { VITE_APP_ENV: 'staging', PROD: true },
+          devFallbackConfig: devFallback,
+        }),
+      /staging/i
+    );
+
+    const validStaging = resolveRuntimeFirebaseConfig(stagingEnv, devFallback);
+    assert.equal(validStaging.ok, true);
+    if (validStaging.ok) {
+      assert.equal(validStaging.config.appEnv, 'staging');
+      assert.equal(validStaging.config.projectId, 'lullaby-nest-staging');
+      assert.equal(validStaging.config.firestoreDatabaseId, 'staging-db-id');
+    }
+  });
+
+  it('3. requires explicit Firebase configuration in production and fails closed when APP_ENV is unset under NODE_ENV=production', () => {
+    assert.equal(resolveAppEnvironment({ NODE_ENV: 'production' }), 'production');
+
+    let fallbackInvoked = false;
+    const missingProdExplicit = resolveRuntimeFirebaseConfig(
+      { APP_ENV: 'production', NODE_ENV: 'production' },
+      () => {
+        fallbackInvoked = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackInvoked, false);
+    assert.equal(missingProdExplicit.ok, false);
+
+    // Stage 5C: NODE_ENV=production with APP_ENV unset must fail closed and never load devFallback
+    const prodUnsetAppEnv = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'production' },
+      () => {
+        fallbackInvoked = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackInvoked, false);
+    assert.equal(prodUnsetAppEnv.ok, false);
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { PROD: true },
+          devFallbackConfig: devFallback,
+        }),
+      /production/i
+    );
+
+    const validProd = resolveRuntimeFirebaseConfig(productionEnv, devFallback);
+    assert.equal(validProd.ok, true);
+    if (validProd.ok) {
+      assert.equal(validProd.config.appEnv, 'production');
+      assert.equal(validProd.config.projectId, 'lullaby-nest-prod');
+      assert.equal(validProd.config.firestoreDatabaseId, 'prod-db-id');
+    }
+  });
+
+  it('4. fails closed when Firebase projectId is missing or placeholder', () => {
+    const { FIREBASE_PROJECT_ID: _ignored, ...stagingNoProject } = stagingEnv;
+    const missingProject = resolveRuntimeFirebaseConfig(stagingNoProject, devFallback);
+    assert.equal(missingProject.ok, false);
+    if (!missingProject.ok) {
+      assert.match(missingProject.error, /FIREBASE_PROJECT_ID/);
+    }
+
+    const remixedProject = resolveRuntimeFirebaseConfig(
+      { ...productionEnv, FIREBASE_PROJECT_ID: 'remixed-project-id' },
+      devFallback
+    );
+    assert.equal(remixedProject.ok, false);
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          runtimeConfig: { ...devFallback, appEnv: 'staging', projectId: '' },
+        }),
+      /projectId/i
+    );
+  });
+
+  it('5. fails closed when Firestore database ID is missing', () => {
+    const { FIREBASE_DATABASE_ID: _ignored, ...prodNoDb } = productionEnv;
+    const missingDb = resolveRuntimeFirebaseConfig(prodNoDb, devFallback);
+    assert.equal(missingDb.ok, false);
+    if (!missingDb.ok) {
+      assert.match(missingDb.error, /FIREBASE_DATABASE_ID/);
+    }
+
+    const badPublic = validatePublicFirebaseConfig(
+      { ...devFallback, appEnv: 'production', firestoreDatabaseId: '   ' },
+      'production'
+    );
+    assert.equal(badPublic.ok, false);
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          runtimeConfig: { ...devFallback, appEnv: 'production', firestoreDatabaseId: '' },
+        }),
+      /firestoreDatabaseId/i
+    );
+  });
+
+  it('6. never exposes GEMINI_API_KEY or server secrets in runtime configuration output', () => {
+    const envWithSecrets = {
+      ...stagingEnv,
+      GEMINI_API_KEY: 'DO_NOT_EXPOSE_GEMINI_SECRET',
+      FIREBASE_WEB_CONFIG_JSON: JSON.stringify({
+        GEMINI_API_KEY: 'DO_NOT_EXPOSE_JSON_SECRET',
+        privateKey: 'BEGIN_PRIVATE_KEY',
+      }),
+    };
+
+    const resolved = resolveRuntimeFirebaseConfig(envWithSecrets, devFallback);
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) {
+      const script = buildRuntimeEnvConfigScript({
+        ...resolved.config,
+        // Simulate accidental extra secret property passed at runtime
+        ...({ GEMINI_API_KEY: 'DO_NOT_EXPOSE_DIRECT_SECRET', adminSecret: 'xyz' } as any),
+      });
+      assert.equal(script.includes('DO_NOT_EXPOSE_GEMINI_SECRET'), false);
+      assert.equal(script.includes('DO_NOT_EXPOSE_JSON_SECRET'), false);
+      assert.equal(script.includes('DO_NOT_EXPOSE_DIRECT_SECRET'), false);
+      assert.equal(script.includes('BEGIN_PRIVATE_KEY'), false);
+      assert.equal(script.includes('GEMINI_API_KEY'), false);
+      assert.match(script, /^window\.__LULLABY_FIREBASE_CONFIG__ = /);
+    }
+  });
+
+  it('7. returns the correct environment project and port for development, staging, and production', () => {
+    const stagingRes = resolveRuntimeFirebaseConfig(stagingEnv, devFallback);
+    const prodRes = resolveRuntimeFirebaseConfig(productionEnv, devFallback);
+    assert.equal(stagingRes.ok, true);
+    assert.equal(prodRes.ok, true);
+
+    if (stagingRes.ok && prodRes.ok) {
+      assert.notEqual(stagingRes.config.projectId, prodRes.config.projectId);
+      assert.notEqual(stagingRes.config.firestoreDatabaseId, prodRes.config.firestoreDatabaseId);
+
+      const frontendFromStaging = selectFrontendFirebaseConfig({
+        runtimeConfig: JSON.parse(
+          buildRuntimeEnvConfigScript(stagingRes.config)
+            .replace(/^window\.__LULLABY_FIREBASE_CONFIG__ = /, '')
+            .replace(/;\s*$/, '')
+        ),
+      });
+      assert.equal(frontendFromStaging.appEnv, 'staging');
+      assert.equal(frontendFromStaging.projectId, 'lullaby-nest-staging');
+
+      // Mismatched declared environment fails closed
+      assert.throws(
+        () =>
+          selectFrontendFirebaseConfig({
+            runtimeConfig: stagingRes.config,
+            viteEnv: { VITE_APP_ENV: 'production', PROD: true },
+          }),
+        /does not match/i
+      );
+    }
+
+    // AI Studio dev server remains on port 3000 even if PORT=8080 is present in non-production
+    assert.equal(resolveServerPort({ NODE_ENV: 'development', PORT: '8080' }), 3000);
+    assert.equal(resolveServerPort({ NODE_ENV: 'production', PORT: '8080' }), 8080);
+    assert.equal(resolveServerPort({ NODE_ENV: 'production' }), 3000);
+  });
+
+  it('8. preserves Firebase Admin token verification without Admin Firestore access and configures /env-config.js safely', () => {
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+    assert.equal(serverSrc.includes('firebase-admin/firestore'), false);
+    assert.equal(serverSrc.includes('getFirestore('), false);
+    assert.match(serverSrc, /getAuth\(adminApp\)\.verifyIdToken\(/);
+    assert.match(serverSrc, /app\.get\("\/env-config\.js"/);
+    assert.match(serverSrc, /"Cache-Control",\s*"no-store"/);
+    assert.match(serverSrc, /if \(appEnv !== "development"\)\s*\{\s*throw new Error/);
+  });
+
+  it('9. preserves synchronous frontend app/db/auth exports and index.html script ordering', () => {
+    const firebaseTs = fs.readFileSync(path.resolve(process.cwd(), 'src/firebase.ts'), 'utf8');
+    assert.match(firebaseTs, /window\.__LULLABY_FIREBASE_CONFIG__/);
+    assert.match(firebaseTs, /export const app = initializeApp\(/);
+    assert.match(firebaseTs, /export const db = getFirestore\(app, firebaseConfig\.firestoreDatabaseId\)/);
+    assert.match(firebaseTs, /export const auth = getAuth\(app\)/);
+
+    const indexHtml = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+    const envScriptIdx = indexHtml.indexOf('<script src="/env-config.js"></script>');
+    const mainScriptIdx = indexHtml.indexOf('<script type="module" src="/src/main.tsx"></script>');
+    assert.ok(envScriptIdx !== -1, 'index.html must load /env-config.js');
+    assert.ok(mainScriptIdx !== -1, 'index.html must load /src/main.tsx');
+    assert.ok(envScriptIdx < mainScriptIdx, '/env-config.js must load synchronously before /src/main.tsx');
+  });
+});
+
+describe('U. Stage 5C Strict Firebase Environment Isolation & Bundle Protection', () => {
+  const devFallback = {
+    projectId: 'dev-project-123',
+    firestoreDatabaseId: 'dev-db-id',
+    apiKey: 'public-dev-web-key',
+    authDomain: 'dev-project-123.firebaseapp.com',
+    appId: '1:111:web:dev',
+    storageBucket: 'dev-project-123.firebasestorage.app',
+  };
+
+  const stagingEnv = {
+    APP_ENV: 'staging',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'lullaby-nest-staging',
+    FIREBASE_DATABASE_ID: 'staging-db-id',
+    FIREBASE_API_KEY: 'public-staging-web-key',
+    FIREBASE_AUTH_DOMAIN: 'lullaby-nest-staging.firebaseapp.com',
+    FIREBASE_APP_ID: '1:222:web:staging',
+    GEMINI_API_KEY: 'super-secret-staging-gemini-key',
+  };
+
+  const productionEnv = {
+    APP_ENV: 'production',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'lullaby-nest-prod',
+    FIREBASE_DATABASE_ID: 'prod-db-id',
+    FIREBASE_API_KEY: 'public-prod-web-key',
+    FIREBASE_AUTH_DOMAIN: 'lullaby-nest-prod.firebaseapp.com',
+    FIREBASE_APP_ID: '1:333:web:prod',
+    GEMINI_API_KEY: 'super-secret-prod-gemini-key',
+  };
+
+  it('1. NODE_ENV=production with APP_ENV unset fails closed even if dev fallback or FIREBASE_* exist', () => {
+    let fallbackCalled = false;
+    const withoutVars = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'production' },
+      () => {
+        fallbackCalled = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackCalled, false);
+    assert.equal(withoutVars.ok, false);
+
+    const withVarsButNoAppEnv = resolveRuntimeFirebaseConfig(
+      {
+        NODE_ENV: 'production',
+        FIREBASE_PROJECT_ID: 'lullaby-nest-prod',
+        FIREBASE_DATABASE_ID: 'prod-db-id',
+        FIREBASE_API_KEY: 'public-prod-web-key',
+        FIREBASE_AUTH_DOMAIN: 'lullaby-nest-prod.firebaseapp.com',
+        FIREBASE_APP_ID: '1:333:web:prod',
+      },
+      () => {
+        fallbackCalled = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackCalled, false);
+    assert.equal(withVarsButNoAppEnv.ok, false);
+  });
+
+  it('2. NODE_ENV=production with APP_ENV=development fails closed and never invokes dev fallback', () => {
+    let fallbackCalled = false;
+    const res = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'production', APP_ENV: 'development' },
+      () => {
+        fallbackCalled = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackCalled, false);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /not permitted when NODE_ENV="production"/);
+    }
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { VITE_APP_ENV: 'development', PROD: true },
+          devFallbackConfig: devFallback,
+        }),
+      /not allowed in a production/i
+    );
+  });
+
+  it('3. NODE_ENV=production with APP_ENV=staging and missing Firebase configuration fails closed', () => {
+    let fallbackCalled = false;
+    const res = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'production', APP_ENV: 'staging' },
+      () => {
+        fallbackCalled = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackCalled, false);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /\[staging\]/);
+    }
+  });
+
+  it('4. NODE_ENV=production with APP_ENV=production and missing Firebase configuration fails closed', () => {
+    let fallbackCalled = false;
+    const res = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'production', APP_ENV: 'production' },
+      () => {
+        fallbackCalled = true;
+        return devFallback;
+      }
+    );
+    assert.equal(fallbackCalled, false);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /\[production\]/);
+    }
+  });
+
+  it('5. NODE_ENV=development with APP_ENV unset permits development fallback', () => {
+    const res = resolveRuntimeFirebaseConfig({ NODE_ENV: 'development' }, devFallback);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.config.appEnv, 'development');
+      assert.equal(res.config.projectId, 'dev-project-123');
+      assert.equal(res.config.firestoreDatabaseId, 'dev-db-id');
+    }
+  });
+
+  it('6. NODE_ENV=development with APP_ENV=development permits development fallback', () => {
+    const res = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'development', APP_ENV: 'development' },
+      devFallback
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.config.appEnv, 'development');
+      assert.equal(res.config.projectId, 'dev-project-123');
+    }
+  });
+
+  it('7. Invalid APP_ENV throws in resolveAppEnvironment and selectFrontendFirebaseConfig and fails in resolveRuntimeFirebaseConfig', () => {
+    assert.throws(
+      () => resolveAppEnvironment({ NODE_ENV: 'development', APP_ENV: 'qa' }),
+      /Invalid APP_ENV/
+    );
+    assert.throws(
+      () => resolveAppEnvironment({ NODE_ENV: 'production', APP_ENV: 'preview' }),
+      /Invalid APP_ENV/
+    );
+    const runtimeInvalid = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'development', APP_ENV: 'qa' },
+      devFallback
+    );
+    assert.equal(runtimeInvalid.ok, false);
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { VITE_APP_ENV: 'qa' },
+          devFallbackConfig: devFallback,
+        }),
+      /Invalid frontend environment/
+    );
+  });
+
+  it('8. Production configuration supplied explicitly initializes successfully', () => {
+    const res = resolveRuntimeFirebaseConfig(productionEnv, devFallback);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.config.appEnv, 'production');
+      assert.equal(res.config.projectId, 'lullaby-nest-prod');
+      assert.equal(res.config.firestoreDatabaseId, 'prod-db-id');
+      assert.equal(res.config.authDomain, 'lullaby-nest-prod.firebaseapp.com');
+    }
+  });
+
+  it('9. Staging configuration supplied explicitly initializes successfully', () => {
+    const res = resolveRuntimeFirebaseConfig(stagingEnv, devFallback);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.config.appEnv, 'staging');
+      assert.equal(res.config.projectId, 'lullaby-nest-staging');
+      assert.equal(res.config.firestoreDatabaseId, 'staging-db-id');
+      assert.equal(res.config.authDomain, 'lullaby-nest-staging.firebaseapp.com');
+    }
+  });
+
+  it('10. Production configuration never reads the development fallback file', () => {
+    let fallbackReadCount = 0;
+    const res = resolveRuntimeFirebaseConfig(productionEnv, () => {
+      fallbackReadCount += 1;
+      return devFallback;
+    });
+    assert.equal(res.ok, true);
+    assert.equal(fallbackReadCount, 0);
+
+    const stagingRes = resolveRuntimeFirebaseConfig(stagingEnv, () => {
+      fallbackReadCount += 1;
+      return devFallback;
+    });
+    assert.equal(stagingRes.ok, true);
+    assert.equal(fallbackReadCount, 0);
+  });
+
+  it('11. /env-config.js script and server route do not expose secrets and return 500 when unconfigured', () => {
+    const res = resolveRuntimeFirebaseConfig(
+      {
+        ...productionEnv,
+        GEMINI_API_KEY: 'TOP_SECRET_GEMINI_KEY',
+        FIREBASE_WEB_CONFIG_JSON: JSON.stringify({
+          GEMINI_API_KEY: 'TOP_SECRET_NESTED_KEY',
+          serviceAccountKey: 'TOP_SECRET_SA',
+        }),
+      },
+      devFallback
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      const script = buildRuntimeEnvConfigScript(res.config);
+      assert.equal(script.includes('TOP_SECRET_GEMINI_KEY'), false);
+      assert.equal(script.includes('TOP_SECRET_NESTED_KEY'), false);
+      assert.equal(script.includes('TOP_SECRET_SA'), false);
+      assert.equal(script.includes('GEMINI_API_KEY'), false);
+    }
+
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+    assert.equal(
+      serverSrc.includes('APP_ENV is unset under NODE_ENV=production; using workspace firebase-applet-config.json'),
+      false,
+      'server.ts must not contain legacy Stage 5B production fallback warning'
+    );
+    assert.match(serverSrc, /if \(isProductionNodeEnv\)\s*\{\s*throw new Error/);
+    assert.match(serverSrc, /if \(!runtimeFirebaseConfig\)\s*\{\s*return res[\s\S]*\.status\(500\)/);
+  });
+
+  it('12. Frontend protection blocks environment mismatches, development runtime in prod builds, and dev config bundling', () => {
+    // Mismatched VITE_APP_ENV vs APP_ENV fails closed
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { VITE_APP_ENV: 'staging', PROD: true },
+          processEnv: { APP_ENV: 'production' },
+          runtimeConfig: { ...devFallback, appEnv: 'staging' },
+        }),
+      /mismatch/i
+    );
+
+    // Production frontend build refuses runtimeConfig claiming appEnv: 'development'
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { PROD: true },
+          runtimeConfig: { ...devFallback, appEnv: 'development' },
+        }),
+      /forbidden in a production/i
+    );
+
+    // Build configuration explicitly excludes firebase-applet-config.json from Vite production bundles
+    const viteConfigSrc = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+    assert.match(viteConfigSrc, /excludeDevFirebaseConfigInBuild/);
+    assert.match(viteConfigSrc, /apply:\s*'build'/);
+    assert.match(viteConfigSrc, /export default undefined;/);
+  });
+});
+
+
+

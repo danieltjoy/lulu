@@ -7,10 +7,12 @@ import {
   getEffectiveNapMinutes,
   getRecommendedSleepRangeHours,
   getTodayDateString,
+  hasMeasurableSleepData,
   parseClockMinutes,
   shiftDateString,
   unwrapBedtimeMinutes,
 } from '../utils/sleepProfileAnalytics.ts';
+import { isValidCalendarDate } from '../utils/sleepValidation.ts';
 
 export { deduplicateSleepLogsByDate };
 
@@ -104,7 +106,7 @@ function computePeriodSlice(
   allLogs: SleepLogEntry[]
 ): PeriodSleepMetrics {
   const logs = allLogs
-    .filter((l) => DATE_REGEX.test(l.date) && l.date >= windowStart && l.date <= windowEnd)
+    .filter((l) => isValidCalendarDate(l.date) && l.date >= windowStart && l.date <= windowEnd)
     .sort((a, b) => a.date.localeCompare(b.date));
 
   const bedMinutes: number[] = [];
@@ -151,11 +153,11 @@ function computePeriodSlice(
     const wMin = parseClockMinutes(log.wakeTime);
     if (wMin !== null) wakeMinutes.push(wMin);
 
-    const overnight = computeOvernightMinutes(log.bedtime, log.wakeTime);
+    const overnight = computeOvernightMinutes(log.bedtime, log.wakeTime, log.fellAsleepTime);
     if (overnight !== null) overnightMinutesList.push(overnight);
 
     let napMinForDay: number | null = null;
-    if (log.napSkipped) {
+    if (log.napSkipped === true) {
       napSkippedCount++;
       napMinForDay = 0;
     } else {
@@ -164,7 +166,10 @@ function computePeriodSlice(
         napRecordedCount++;
         napDurations.push(effNap);
         napMinForDay = effNap;
-      } else if (typeof log.napDurationMinutes === 'number' && log.napDurationMinutes === 0) {
+      } else if (
+        (typeof log.napDurationMinutes === 'number' && log.napDurationMinutes === 0) ||
+        (typeof log.napCount === 'number' && log.napCount === 0)
+      ) {
         napSkippedCount++;
         napMinForDay = 0;
       } else {
@@ -215,13 +220,16 @@ function computePeriodSlice(
       ? Math.round(wakingDurations.reduce((a, b) => a + b, 0) / wakingDurations.length)
       : null;
 
-  const sufficientData = logs.length >= 2;
+  const measurableRecordsCount = logs.filter(hasMeasurableSleepData).length;
+  const sufficientData = logs.length >= 2 && measurableRecordsCount >= 2;
   const insufficientReason =
     logs.length === 0
       ? `No sleep records exist between ${windowStart} and ${windowEnd}.`
       : logs.length === 1
         ? `Only 1 sleep record exists between ${windowStart} and ${windowEnd}; at least 2–3 records are needed to observe a reliable pattern.`
-        : null;
+        : measurableRecordsCount < 2
+          ? `${logs.length} sleep records exist between ${windowStart} and ${windowEnd}, but only ${measurableRecordsCount} contain measurable sleep metrics (bedtime, wake time, sleep onset, nap timing, or night wakings).`
+          : null;
 
   return {
     period,
@@ -319,8 +327,8 @@ export function analyzeSleepPatterns(
 
   const todayStr = getTodayDateString(timezone);
   const anchorDate =
-    anchorDateOverride && DATE_REGEX.test(anchorDateOverride)
-      ? anchorDateOverride
+    anchorDateOverride && isValidCalendarDate(anchorDateOverride)
+      ? anchorDateOverride.trim()
       : sortedDates.length > 0 && sortedDates[sortedDates.length - 1] > todayStr
         ? sortedDates[sortedDates.length - 1]
         : todayStr;

@@ -1,12 +1,39 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import {defineConfig, type Plugin} from 'vite';
 
-export default defineConfig(({mode}) => {
-  const env = loadEnv(mode, '.', '');
+function excludeDevFirebaseConfigInBuild(): Plugin {
+  const devFirebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const virtualId = '\0virtual:excluded-dev-firebase-config';
   return {
-    plugins: [react(), tailwindcss()],
+    name: 'exclude-dev-firebase-config-in-build',
+    apply: 'build',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (source === '../firebase-applet-config.json' || source === './firebase-applet-config.json') {
+        return virtualId;
+      }
+      if (importer && source.endsWith('firebase-applet-config.json')) {
+        const resolved = path.resolve(path.dirname(importer), source);
+        if (resolved === devFirebaseConfigPath) {
+          return virtualId;
+        }
+      }
+      return null;
+    },
+    load(id) {
+      if (id === virtualId) {
+        return 'export default undefined;';
+      }
+      return null;
+    },
+  };
+}
+
+export default defineConfig(() => {
+  return {
+    plugins: [excludeDevFirebaseConfigInBuild(), react(), tailwindcss()],
     define: {},
     resolve: {
       alias: {

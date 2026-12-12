@@ -761,6 +761,14 @@ export function buildChildSleepContext(
       `Only ${patterns.last7Days.recordsAnalysed} log(s) recorded in the last 7 days.`
     );
   }
+  if (
+    boundedLogs.length > 0 &&
+    patterns.last7Days.recordsAnalysed >= 2 &&
+    !patterns.last7Days.sufficientData &&
+    patterns.last7Days.insufficientReason
+  ) {
+    missingInformation.push(patterns.last7Days.insufficientReason);
+  }
   if (patterns.last7Days.napMissingCount > 0) {
     missingInformation.push(
       `${patterns.last7Days.napMissingCount} day(s) in the last 7 days had missing nap entries (not treated as skipped).`
@@ -772,15 +780,50 @@ export function buildChildSleepContext(
     );
   }
 
-  // Deterministic medical red-flag pre-screening across all parent-submitted text
-  const textsToScreen: Array<string | undefined> = [
+  const initialProblem = sanitizePromptText(payload.initialAssessment?.problem, 1000);
+  const initialResettle = sanitizePromptText(payload.initialAssessment?.resettleMethod, 300);
+  const latestProblem = sanitizePromptText(payload.latestAssessment?.problem, 1000);
+  const latestResettle = sanitizePromptText(payload.latestAssessment?.resettleMethod, 300);
+
+  // Deterministic medical red-flag pre-screening across current parent-submitted text,
+  // latest reassessment, and initial assessment fields (preserving profile isolation & resolution checks).
+  const currentTextsToScreen: Array<string | undefined> = [
     parentConcerns,
     normalizedProfile.primaryChallenge,
     normalizedProfile.sleepEnvironment,
+    latestProblem || undefined,
+    latestResettle || undefined,
     ...recentLogsDetailed.flatMap((l) => [l.parentNotes, l.notableChanges, l.fallingAsleepBehavior, l.resettledWith]),
     ...recommendationsContext.map((r) => r.parentComment),
   ];
-  const medicalPreScreen = screenInputForMedicalRedFlags(textsToScreen);
+
+  const initialAssessmentTexts: Array<string | undefined> = [
+    initialProblem || undefined,
+    initialResettle || undefined,
+  ];
+
+  const currentPreScreen = screenInputForMedicalRedFlags(currentTextsToScreen);
+  const initialPreScreen = screenInputForMedicalRedFlags(initialAssessmentTexts);
+
+  // If urgent/consult signals exist only in an older initialAssessment while a separate latestAssessment exists
+  // (and were not explicitly marked resolved/negated), keep screening conservative and flag status as unclear.
+  const hasOnlyHistoricalInitialSignal =
+    !currentPreScreen.hasUrgentRedFlag &&
+    !currentPreScreen.hasNonUrgentMedicalConcern &&
+    (initialPreScreen.hasUrgentRedFlag || initialPreScreen.hasNonUrgentMedicalConcern);
+
+  if (hasOnlyHistoricalInitialSignal) {
+    missingInformation.push(
+      payload.latestAssessment
+        ? 'Initial assessment noted health or breathing symptoms not reiterated or confirmed resolved in the latest reassessment; clinician review is advised to confirm current status.'
+        : 'Initial assessment noted health or breathing symptoms without recent status confirmation; clinician review is advised before behavioural sleep changes.'
+    );
+  }
+
+  const medicalPreScreen = screenInputForMedicalRedFlags([
+    ...currentTextsToScreen,
+    ...initialAssessmentTexts,
+  ]);
 
   return {
     ok: true,

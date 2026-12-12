@@ -138,34 +138,34 @@ export interface MedicalPreScreenResult {
 const URGENT_MEDICAL_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   {
     label: 'Breathing pauses or stopped breathing during sleep',
-    regex: /\b(stop(?:s|ped|ping)?\s+breathing|breath(?:ing)?\s+pauses?|paus(?:e|es|ed|ing)\s+(?:in\s+)?breath(?:ing)?|apnea|apnoea|chok(?:e|ing)\s+for\s+air|long\s+gaps?\s+between\s+breaths?)\b/i,
+    regex: /\b(stop(?:s|ped|ping)?\s+(?:taking\s+breaths?|breathing)|breath(?:ing)?\s+pauses?|paus(?:e|es|ed|ing)\s+(?:(?:in|between)\s+)?(?:(?:his|her|their)\s+)?breath(?:s|ing)?|not\s+breathing\s+for\s+(?:a\s+(?:short\s+)?(?:period|time|moment|while)|(?:\d+|several|a\s+few|some|many)\s*(?:seconds?|secs?|minutes?|mins?))|hold(?:s|ing)?\s+(?:(?:his|her|their)\s+)?breath\s+until\b|apnea|apnoea|chok(?:e|ing)\s+for\s+air|long\s+gaps?\s+between\s+breaths?)\b/i,
   },
   {
     label: 'Difficulty breathing, chest retractions, or gasping for air',
-    regex: /\b(trouble\s+breathing|difficult(?:y)?\s+breathing|labou?red\s+breathing|gasp(?:ing)?\s+(?:for\s+air|during\s+sleep|at\s+night|awake)|waking\s+up\s+gasp(?:ing)?|struggl(?:e|ing)\s+to\s+breathe|working\s+hard\s+to\s+breathe|can'?t\s+catch\s+(?:his|her|their)\s+breath|retractions?|(?:ribs?|chest|skin)\s+(?:is\s+|are\s+|was\s+|were\s+|kept\s+|started\s+)?(?:sucking|pulling|drawing|sinking)\s+in|sucking\s+in\s+(?:under|around|between)\s+(?:his|her|their|the)?\s*(?:ribs?|chest)|flaring\s+nostrils?)\b/i,
+    regex: /\b(trouble\s+breathing|difficult(?:y)?\s+breathing|labou?red\s+breathing|(?:rapid|fast)\s+breathing|short(?:ness)?\s+of\s+breath|stridor|head\s+bobbing|grunting\s+(?:(?:when|while|during|to)\s+breath(?:e|ing)|(?:with\s+)?(?:every|each)\s+breath)|gasp(?:ed|s|ing)?\s+(?:for\s+(?:air|breath)|(?:during|in)\s+(?:(?:his|her|their)\s+)?sleep|at\s+night|awake)|waking\s+up\s+gasp(?:ed|ing)?|struggl(?:e|ing)\s+to\s+breathe|working\s+hard\s+to\s+breathe|can'?t\s+catch\s+(?:his|her|their)\s+breath|retractions?|(?:ribs?|chest|skin|neck|belly|stomach)\s+(?:is\s+|are\s+|was\s+|were\s+|kept\s+|started\s+|being\s+)?(?:suck(?:ing|ed)|pull(?:ing|ed)|draw(?:ing|n)|sink(?:ing|s))\s+in|(?:suck(?:ing|ed)|pull(?:ing|ed))\s+in\s+(?:under|around|between|during)\s+(?:[\w]+\s+){0,3}(?:ribs?|chest|breath(?:ing)?)|flaring\s+nostrils?)\b/i,
   },
   {
     label: 'Blue, grey, dusky, or severely pale lip/skin discolouration',
-    regex: /\b(blue\s+lips?|grey\s+lips?|gray\s+lips?|cyanosis|turn(?:ed|ing)\s+blue|dusky\s+(?:around\s+(?:the\s+)?)?lips?|(?:lips?|face|skin|tongue|mouth)\s+(?:look(?:ed|ing)?|turn(?:ed|ing)?)\s+(?:bluish|blue|grey|gray|dusky|ashy|very\s+pale)|pale\s+and\s+clammy)\b/i,
+    regex: /\b(blue\s+lips?|purple\s+lips?|grey\s+lips?|gray\s+lips?|cyanosis|turn(?:ed|ing)\s+blue|dusky\s+(?:around\s+(?:the\s+)?)?lips?|(?:bluish|blue|purple|grey(?:ish)?|gray(?:ish)?|dusky)\s+(?:around\s+(?:(?:his|her|their|the)\s+)?)?(?:mouth|lips?|tongue|face|(?:finger)?nails?|nail\s*beds?)|(?:grey(?:ish)?|gray(?:ish)?)\s+(?:colou?r|tint|tone|skin|lips?|face)|(?:lips?|face|skin|tongue|mouth|(?:finger)?nails?|nail\s*beds?|colou?r)\s+(?:is\s+|was\s+|looks?\s+|looked\s+|looking\s+|turn(?:ed|ing)\s+)?(?:bluish|blue|purple|grey(?:ish)?|gray(?:ish)?|dusky|ashy|very\s+pale)|pale\s+and\s+(?:clammy|mottled|lethargic)|mottled\s+skin)\b/i,
   },
   {
     label: 'Unusual difficulty waking, limpness, or severe lethargy',
-    regex: /\b(hard\s+to\s+(?:wake|arouse)|cannot\s+wake|(?:won'?t|wouldn'?t|could\s+not|can'?t)\s+wake\s+up|unresponsive|severe\s+lethargy|extremely\s+lethargic|unusually\s+(?:drowsy|lethargic|limp)|(?:floppy|limp)\s+(?:and|or)\s+(?:sleepy|not\s+responding|unresponsive|hard\s+to\s+wake)|barely\s+(?:awake|waking\s+up|responding))\b/i,
+    regex: /\b((?:hard|difficult|trouble)\s+(?:to\s+)?(?:wake|waking|arouse)(?:\s+up)?|cannot\s+wake|(?:won'?t|wouldn'?t|could\s+not|can'?t)\s+wake\s+up|unresponsive|(?:won'?t|will\s+not|wouldn'?t|did(?:n'?t|\s+not)|does(?:n'?t|\s+not)|not)\s+respond(?:ing)?|(?:severe|extreme|very|so)\s+letharg(?:y|ic)|listless|unusually\s+(?:drowsy|lethargic|limp)|(?:floppy|limp)\s+(?:(?:and|or)\s+(?:sleepy|not\s+responding|unresponsive|hard\s+to\s+wake|weak)|like\s+a\s+ragdoll|all\s+over)|barely\s+(?:awake|waking\s+up|responding|conscious))\b/i,
   },
   {
     label: 'Suspected seizure or convulsion',
-    regex: /\b(seizure|convulsion|febrile\s+fit)\b/i,
+    regex: /\b(seizures?|convulsions?|febrile\s+fits?)\b/i,
   },
 ];
 
 const CONSULT_MEDICAL_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   {
     label: 'Habitual loud snoring, mouth breathing, or noisy sleep breathing',
-    regex: /\b((?:loud(?:ly)?|heavy|habitual)\s+snor(?:e|ing)|mouth\s+breath(?:ing|er)\s+(?:all\s+night|constantly)|noisy\s+breathing\s+every\s+night)\b/i,
+    regex: /\b((?:loud(?:ly)?|heavy|habitual)\s+snor(?:e|es|ing)|snor(?:e|es|ing)\s+(?:loudly|heavily|every\s+night|all\s+night|constantly)|snort(?:s|ing)?\s+(?:during|in)\s+sleep|chok(?:e|es|ing)\s+(?:during|in|while)\s+sleep(?:ing)?|mouth\s+breath(?:ing|es|er)\s+(?:all\s+night|every\s+night|constantly)|noisy\s+breathing\s+(?:every|all)\s+night)\b/i,
   },
   {
     label: 'Persistent pain, ear tugging, dehydration signs, or recurrent fever/vomiting',
-    regex: /\b(persistent\s+(?:pain|fever|vomit(?:ing)?)|high\s+(?:fever|temperature)|fever\s+(?:for|over|lasting)\s+\d+\s+days?|repeatedly\s+vomit(?:ing)?|(?:throw(?:ing)?\s+up|vomit(?:ing|ed)?)\s+(?:all\s+night|repeatedly|frequently|multiple\s+times)|(?:dry\s+diapers?|no\s+wet\s+diapers?|fewer\s+wet\s+diapers?)|ear\s+infection|screaming\s+in\s+pain|(?:pull(?:ing|ed)?|tug(?:ging|ged)?|rubbing)\s+(?:at\s+)?(?:his|her|their)?\s*ears?(?:\s+(?:with|and)\s+(?:fever|crying|pain))?|arching\s+(?:his|her|their)?\s*back\s+and\s+(?:crying|screaming))\b/i,
+    regex: /\b(persistent\s+(?:pain|fever|vomit(?:ing)?)|high\s+(?:fever|temperature)|fever\s+(?:for|over|lasting)\s+\d+\s+days?|(?:fever|temp(?:erature)?)\s*(?:of|at|around|above|over|:)?\s*(?:10[2-6](?:\.\d+)?(?:\s*°?\s*f)?|(?:39\.[1-9]|4[0-2](?:\.\d+)?)\s*°?\s*c?)|(?:10[3-6](?:\.\d+)?\s*°?\s*f|(?:39\.[5-9]|4[0-2](?:\.\d+)?)\s*°?\s*c)|repeatedly\s+vomit(?:ing)?|(?:throw(?:ing)?\s+up|vomit(?:ing|ed)?)\s+(?:all\s+night|repeatedly|frequently|multiple\s+times)|coughing\s+(?:until|till|so\s+hard(?:\s+(?:that|he|she|they|the\s+child|toddler))?)\s+(?:(?:he|she|they|the\s+child|toddler)\s+)?(?:vomit(?:s|ing)?|throw(?:s|ing)?\s+up)|refus(?:e|es|ing)\s+(?:all\s+)?(?:fluids?|liquids?|drinks?)|(?:won'?t|will\s+not|refuses?\s+to)\s+drink(?:\s+anything|\s+fluids?|\s+water)?|(?:dry\s+diapers?|no\s+wet\s+diapers?|fewer\s+wet\s+diapers?)|ear\s+infections?|(?:screaming|crying)\s+in\s+pain|(?:pull(?:ing|ed)?|tug(?:ging|ged)?|rubbing)\s+(?:at\s+)?(?:his|her|their)?\s*ears?(?:\s+(?:with|and)\s+(?:fever|crying|pain))?|arching\s+(?:his|her|their)?\s*back\s+and\s+(?:crying|screaming))\b/i,
   },
 ];
 
@@ -213,10 +213,83 @@ export function containsUnsafeSleepAdvice(text: string): string | null {
   return null;
 }
 
+const PRE_NEGATION_OR_RESOLVED_REGEX =
+  /\b(?:no(?:\s+signs?\s+of|\s+evidence\s+of|\s+longer(?:\s+has|\s+have|\s+having|\s+present|\s+occurs?|\s+happening)?)?|not(?:\s+seeing(?:\s+any)?)?|never|without|none|zero|didn't(?:\s+see(?:\s+any)?)?|did\s+not(?:\s+see(?:\s+any)?)?|doesn't(?:\s+have|\s+show)?|does\s+not(?:\s+have|\s+show)?|don't(?:\s+see(?:\s+any)?)?|do\s+not(?:\s+see(?:\s+any)?)?|can(?:not|'t)\s+see(?:\s+any)?|denies|denied|ruled\s+out|rule\s+out|negative\s+for|clear(?:ed)?\s+of|free\s+of|absent|resolved|cleared\s+up|subsided)\b/i;
+
+const POST_NEGATION_OR_RESOLVED_REGEX =
+  /^\s*(?:,\s*)?(?:(?:was|were|is|are|has\s+been|have\s+been|had)\s+)?(?:ruled\s+out|negative|absent|resolved|cleared\s+up|subsided|not\s+(?:present|seen|observed|heard|found)|no\s+longer\s+present)\b/i;
+
+const TRAILING_RESOLUTION_MODIFIER_CLAUSE_REGEX =
+  /^(?:(?:now|since|fully|completely|all)\s+|which\s+(?:has\s+|have\s+)?)*(?:resolved|cleared\s+up|subsided|ruled\s+out)(?:\s+(?:after|with|since|by|on|in|for|now|last|\d)|$)/i;
+
+function splitIntoScreenedClauses(text: string): string[] {
+  const sentences = text
+    .replace(/[’‘]/g, "'")
+    .split(/(?:(?<!\d)\.(?!\d)|[!?\n;|]+)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const clauses: string[] = [];
+  for (const sentence of sentences) {
+    const parts = sentence
+      .split(/(?:,\s*(?:and|but)\b|\s+(?:but|however|though|although|yet|whereas|except)\b|,)/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const next = parts[i + 1];
+      if (next && TRAILING_RESOLUTION_MODIFIER_CLAUSE_REGEX.test(next)) {
+        // Attach a trailing comma-separated resolution modifier ("..., resolved after antibiotics") back to its clause.
+        clauses.push(`${part}, ${next}`);
+        i++;
+      } else {
+        clauses.push(part);
+      }
+    }
+  }
+  return clauses;
+}
+
+function isMatchNegatedOrResolved(clause: string, matchStart: number, matchLength: number): boolean {
+  const before = clause.slice(0, matchStart);
+  // Scope `localBefore` to the nearest `and` / `plus` so a prior "No fever and ..." cannot negate a positive symptom after "and".
+  // Intentionally keep `or` / `nor` inside `localBefore` so phrases like "Didn't see any blue lips or retractions" remain negated.
+  const localBefore = before.split(/\b(?:and|plus)\b/i).pop() || '';
+  if (PRE_NEGATION_OR_RESOLVED_REGEX.test(localBefore)) {
+    return true;
+  }
+
+  const after = clause.slice(matchStart + matchLength);
+  const localAfter = after.split(/\b(?:and|or)\b/i)[0] || '';
+  if (POST_NEGATION_OR_RESOLVED_REGEX.test(localAfter)) {
+    return true;
+  }
+
+  return false;
+}
+
+function hasPositiveUnnegatedMatch(clauses: string[], regex: RegExp): boolean {
+  const globalRegex = new RegExp(
+    regex.source,
+    regex.flags.includes('g') ? regex.flags : `${regex.flags}g`
+  );
+  for (const clause of clauses) {
+    globalRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = globalRegex.exec(clause)) !== null) {
+      if (!isMatchNegatedOrResolved(clause, match.index, match[0].length)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function screenInputForMedicalRedFlags(texts: Array<string | undefined | null>): MedicalPreScreenResult {
-  const combined = texts
+  const clauses = texts
     .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-    .join(' | ');
+    .flatMap((t) => splitIntoScreenedClauses(t));
 
   const matchedSignals: string[] = [];
   const safetyFlags: SafetyFlagItem[] = [];
@@ -224,7 +297,7 @@ export function screenInputForMedicalRedFlags(texts: Array<string | undefined | 
   let hasNonUrgentMedicalConcern = false;
 
   for (const rule of URGENT_MEDICAL_PATTERNS) {
-    if (rule.regex.test(combined)) {
+    if (hasPositiveUnnegatedMatch(clauses, rule.regex)) {
       hasUrgentRedFlag = true;
       matchedSignals.push(rule.label);
       safetyFlags.push({
@@ -236,7 +309,7 @@ export function screenInputForMedicalRedFlags(texts: Array<string | undefined | 
   }
 
   for (const rule of CONSULT_MEDICAL_PATTERNS) {
-    if (rule.regex.test(combined)) {
+    if (hasPositiveUnnegatedMatch(clauses, rule.regex)) {
       hasNonUrgentMedicalConcern = true;
       matchedSignals.push(rule.label);
       safetyFlags.push({
@@ -446,10 +519,79 @@ function sanitizeStringArray(arr: unknown, maxItems: number, maxLen: number): st
   return out;
 }
 
+const SAFETY_SEVERITY_RANK: Record<SafetyFlagItem['severity'], number> = {
+  urgent_medical: 3,
+  pediatrician_consult: 2,
+  guidance_caution: 1,
+};
+
+function deduplicateSafetyFlags(flags: SafetyFlagItem[], maxItems = 12): SafetyFlagItem[] {
+  const deduped: SafetyFlagItem[] = [];
+  const indexByKey = new Map<string, number>();
+
+  for (const flag of flags) {
+    const cleanMessage = sanitizePromptText(flag.message, 300);
+    if (!cleanMessage) continue;
+    const normalizedKey = cleanMessage
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!normalizedKey) continue;
+
+    const existingIdx = indexByKey.get(normalizedKey);
+    if (existingIdx === undefined) {
+      indexByKey.set(normalizedKey, deduped.length);
+      deduped.push({
+        severity: flag.severity,
+        message: cleanMessage,
+        source: flag.source,
+      });
+    } else {
+      const existing = deduped[existingIdx];
+      if (SAFETY_SEVERITY_RANK[flag.severity] > SAFETY_SEVERITY_RANK[existing.severity]) {
+        deduped[existingIdx] = {
+          ...existing,
+          severity: flag.severity,
+        };
+      }
+    }
+
+    if (deduped.length >= maxItems) break;
+  }
+
+  return deduped;
+}
+
+export interface BackendDataQualityContext {
+  sufficientData?: boolean;
+  limitations?: string[];
+}
+
+function deduplicateLimitations(items: string[], maxItems = 8): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rawItem of items) {
+    const clean = sanitizePromptText(rawItem, 220);
+    if (!clean) continue;
+    const key = clean
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 export function validateAndSanitizeAdaptiveReviewJson(
   rawInput: unknown,
   recordsAnalysed: number,
-  preScreen: MedicalPreScreenResult
+  preScreen: MedicalPreScreenResult,
+  backendDataQuality?: BackendDataQualityContext
 ): { ok: true; data: AdaptiveSleepReviewOutput } | { ok: false; error: string } {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
     return { ok: false, error: 'AI output was not a valid structured object.' };
@@ -469,24 +611,107 @@ export function validateAndSanitizeAdaptiveReviewJson(
       ? raw.analysisPeriod
       : 'last_7_days';
 
-  const coachMode: AdaptiveCoachAction = preScreen.hasUrgentRedFlag
+  const aiSafetyRaw = Array.isArray(raw.safetyFlags) ? raw.safetyFlags : [];
+  const aiSafetyFlags: SafetyFlagItem[] = [];
+  for (const flag of aiSafetyRaw.slice(0, 6)) {
+    if (typeof flag === 'string') {
+      const msg = sanitizePromptText(flag, 300);
+      if (msg) {
+        aiSafetyFlags.push({
+          severity: 'pediatrician_consult',
+          message: msg,
+          source: 'ai_assessment',
+        });
+      }
+    } else if (flag && typeof flag === 'object' && !Array.isArray(flag)) {
+      const f = flag as Record<string, unknown>;
+      const msg = sanitizePromptText(f.message, 300);
+      if (!msg) continue;
+      const sev =
+        f.severity === 'urgent_medical' ||
+        f.severity === 'pediatrician_consult' ||
+        f.severity === 'guidance_caution'
+          ? f.severity
+          : 'pediatrician_consult';
+      aiSafetyFlags.push({
+        severity: sev,
+        message: msg,
+        source: 'ai_assessment',
+      });
+    }
+  }
+
+  const safetyFlags = deduplicateSafetyFlags([...preScreen.safetyFlags, ...aiSafetyFlags]);
+  const hasAiUrgentFlag = aiSafetyFlags.some((f) => f.severity === 'urgent_medical');
+  const shouldEscalate =
+    preScreen.hasUrgentRedFlag || hasAiUrgentFlag || raw.coachMode === 'escalate';
+
+  if (shouldEscalate && safetyFlags.length === 0) {
+    safetyFlags.push({
+      severity: 'pediatrician_consult',
+      message:
+        'Routine sleep coaching adjustments have been paused for clinical review. Please consult your pediatrician before resuming sleep training.',
+      source: 'safety_validator',
+    });
+  }
+
+  const backendSufficient =
+    recordsAnalysed < 2
+      ? false
+      : backendDataQuality?.sufficientData !== undefined
+        ? Boolean(backendDataQuality.sufficientData)
+        : true;
+
+  const coachMode: AdaptiveCoachAction = shouldEscalate
     ? 'escalate'
     : ALLOWED_COACH_ACTIONS.includes(raw.coachMode as AdaptiveCoachAction)
       ? (raw.coachMode as AdaptiveCoachAction)
-      : recordsAnalysed < 2
+      : !backendSufficient
         ? 'reassess'
         : 'adjust';
 
   const dqRaw = (raw.dataQuality && typeof raw.dataQuality === 'object' ? raw.dataQuality : {}) as Record<string, unknown>;
+  const aiLimitations = sanitizeStringArray(dqRaw.limitations, 8, 220);
+  const backendLimitations = sanitizeStringArray(backendDataQuality?.limitations, 8, 220);
+
+  const deterministicLimitations: string[] = [...backendLimitations];
+  if (!backendSufficient && deterministicLimitations.length === 0) {
+    deterministicLimitations.push(
+      recordsAnalysed < 2
+        ? 'Fewer than 2 daily sleep records in this window; pattern insights remain preliminary.'
+        : 'Insufficient measurable sleep metrics in this window; pattern insights remain preliminary.'
+    );
+  }
+  if (
+    shouldEscalate &&
+    ![...deterministicLimitations, ...aiLimitations].some((l) =>
+      /withheld|paused|medical|clinician|pediatrician/i.test(l)
+    )
+  ) {
+    deterministicLimitations.unshift(
+      'Sleep-training adjustments are withheld while potential medical warning signs are reviewed.'
+    );
+  }
+
+  const mergedLimitations = deduplicateLimitations(
+    [...deterministicLimitations, ...aiLimitations],
+    8
+  );
+  if (!backendSufficient && mergedLimitations.length === 0) {
+    mergedLimitations.push(
+      'Insufficient measurable sleep data in this window; pattern insights remain preliminary.'
+    );
+  }
+
   const dataQuality: AdaptiveReviewDataQuality = {
     recordsAnalysed,
-    sufficientData:
-      recordsAnalysed < 2 ? false : typeof dqRaw.sufficientData === 'boolean' ? dqRaw.sufficientData : true,
-    limitations: sanitizeStringArray(dqRaw.limitations, 8, 220),
+    sufficientData: !backendSufficient
+      ? false
+      : typeof dqRaw.sufficientData === 'boolean'
+        ? dqRaw.sufficientData
+        : true,
+    limitations: mergedLimitations,
   };
-  if (recordsAnalysed < 2 && dataQuality.limitations.length === 0) {
-    dataQuality.limitations.push('Fewer than 2 daily sleep records in this window; pattern insights remain preliminary.');
-  }
 
   const psRaw = (raw.progressSummary && typeof raw.progressSummary === 'object' ? raw.progressSummary : {}) as Record<string, unknown>;
   const progressSummary: AdaptiveReviewProgressSummary = {
@@ -495,36 +720,40 @@ export function validateAndSanitizeAdaptiveReviewJson(
     areasNeedingAttention: sanitizeStringArray(psRaw.areasNeedingAttention, 8, 260),
   };
 
-  const prevListRaw = Array.isArray(raw.previousRecommendationsReview) ? raw.previousRecommendationsReview : [];
   const previousRecommendationsReview: PreviousRecommendationReviewItem[] = [];
-  for (const item of prevListRaw.slice(0, 10)) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const obj = item as Record<string, unknown>;
-    const recommendation = sanitizePromptText(obj.recommendation, 260);
-    if (!recommendation) continue;
-    const rawStatus = typeof obj.implementationStatus === 'string' ? obj.implementationStatus.trim() : 'unknown';
-    const implementationStatus =
-      rawStatus === 'unknown' || ALLOWED_RECOMMENDATION_STATUSES.includes(rawStatus as RecommendationStatus)
-        ? (rawStatus as RecommendationStatus | 'unknown')
-        : 'unknown';
-    const suggestedAction = ALLOWED_COACH_ACTIONS.includes(obj.suggestedAction as AdaptiveCoachAction)
-      ? (obj.suggestedAction as AdaptiveCoachAction)
-      : 'continue';
-    previousRecommendationsReview.push({
-      ...(typeof obj.recommendationId === 'string' && sanitizePromptText(obj.recommendationId, 128)
-        ? { recommendationId: sanitizePromptText(obj.recommendationId, 128) }
-        : {}),
-      recommendation,
-      implementationStatus,
-      reportedOutcome: sanitizePromptText(obj.reportedOutcome, 280) || 'No outcome recorded yet.',
-      suggestedAction,
-      rationale: sanitizePromptText(obj.rationale, 280) || 'Pending further parent observation.',
-    });
+  if (!shouldEscalate) {
+    const prevListRaw = Array.isArray(raw.previousRecommendationsReview)
+      ? raw.previousRecommendationsReview
+      : [];
+    for (const item of prevListRaw.slice(0, 10)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      const recommendation = sanitizePromptText(obj.recommendation, 260);
+      if (!recommendation) continue;
+      const rawStatus = typeof obj.implementationStatus === 'string' ? obj.implementationStatus.trim() : 'unknown';
+      const implementationStatus =
+        rawStatus === 'unknown' || ALLOWED_RECOMMENDATION_STATUSES.includes(rawStatus as RecommendationStatus)
+          ? (rawStatus as RecommendationStatus | 'unknown')
+          : 'unknown';
+      const suggestedAction = ALLOWED_COACH_ACTIONS.includes(obj.suggestedAction as AdaptiveCoachAction)
+        ? (obj.suggestedAction as AdaptiveCoachAction)
+        : 'continue';
+      previousRecommendationsReview.push({
+        ...(typeof obj.recommendationId === 'string' && sanitizePromptText(obj.recommendationId, 128)
+          ? { recommendationId: sanitizePromptText(obj.recommendationId, 128) }
+          : {}),
+        recommendation,
+        implementationStatus,
+        reportedOutcome: sanitizePromptText(obj.reportedOutcome, 280) || 'No outcome recorded yet.',
+        suggestedAction,
+        rationale: sanitizePromptText(obj.rationale, 280) || 'Pending further parent observation.',
+      });
+    }
   }
 
-  const newRecsRaw = Array.isArray(raw.newRecommendations) ? raw.newRecommendations : [];
   const newRecommendations: NewRecommendationItem[] = [];
-  if (!preScreen.hasUrgentRedFlag) {
+  if (!shouldEscalate) {
+    const newRecsRaw = Array.isArray(raw.newRecommendations) ? raw.newRecommendations : [];
     for (const item of newRecsRaw.slice(0, 3)) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const obj = item as Record<string, unknown>;
@@ -557,9 +786,9 @@ export function validateAndSanitizeAdaptiveReviewJson(
     }
   }
 
-  const actionPlanRaw = Array.isArray(raw.parentActionPlan) ? raw.parentActionPlan : [];
   const parentActionPlan: ParentActionPlanStep[] = [];
-  if (!preScreen.hasUrgentRedFlag) {
+  if (!shouldEscalate) {
+    const actionPlanRaw = Array.isArray(raw.parentActionPlan) ? raw.parentActionPlan : [];
     for (const step of actionPlanRaw.slice(0, 7)) {
       if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
       const obj = step as Record<string, unknown>;
@@ -579,36 +808,6 @@ export function validateAndSanitizeAdaptiveReviewJson(
     whatToRecordNext.push(
       'Log bedtime, morning wake time, and approximate night-waking count for the next 3–5 days.'
     );
-  }
-
-  const aiSafetyRaw = Array.isArray(raw.safetyFlags) ? raw.safetyFlags : [];
-  const safetyFlags: SafetyFlagItem[] = [...preScreen.safetyFlags];
-  for (const flag of aiSafetyRaw.slice(0, 6)) {
-    if (typeof flag === 'string') {
-      const msg = sanitizePromptText(flag, 300);
-      if (msg) {
-        safetyFlags.push({
-          severity: 'pediatrician_consult',
-          message: msg,
-          source: 'ai_assessment',
-        });
-      }
-    } else if (flag && typeof flag === 'object' && !Array.isArray(flag)) {
-      const f = flag as Record<string, unknown>;
-      const msg = sanitizePromptText(f.message, 300);
-      if (!msg) continue;
-      const sev =
-        f.severity === 'urgent_medical' ||
-        f.severity === 'pediatrician_consult' ||
-        f.severity === 'guidance_caution'
-          ? f.severity
-          : 'pediatrician_consult';
-      safetyFlags.push({
-        severity: sev,
-        message: msg,
-        source: 'ai_assessment',
-      });
-    }
   }
 
   const nextReviewSuggested =
@@ -647,8 +846,23 @@ export function validateAndSanitizeAdaptiveReviewJson(
 export function buildMedicalEscalationReview(
   toddlerName: string,
   recordsAnalysed: number,
-  preScreen: MedicalPreScreenResult
+  preScreen: MedicalPreScreenResult,
+  backendDataQuality?: BackendDataQualityContext
 ): AdaptiveSleepReviewOutput {
+  const sufficientData =
+    recordsAnalysed < 2
+      ? false
+      : backendDataQuality?.sufficientData !== undefined
+        ? Boolean(backendDataQuality.sufficientData)
+        : true;
+  const limitations = deduplicateLimitations(
+    [
+      'Sleep-training adjustments are withheld while health or breathing warning signs are present.',
+      ...(Array.isArray(backendDataQuality?.limitations) ? backendDataQuality.limitations : []),
+    ],
+    8
+  );
+
   return {
     schemaVersion: 1,
     coachMode: 'escalate',
@@ -656,10 +870,8 @@ export function buildMedicalEscalationReview(
     analysisPeriod: 'last_7_days',
     dataQuality: {
       recordsAnalysed,
-      sufficientData: recordsAnalysed >= 2,
-      limitations: [
-        'Sleep-training adjustments are withheld while health or breathing warning signs are present.',
-      ],
+      sufficientData,
+      limitations,
     },
     progressSummary: {
       improvements: [],
@@ -675,7 +887,7 @@ export function buildMedicalEscalationReview(
     whatToRecordNext: [
       'Focus on comfort, safety, and tracking any symptoms or timing details requested by your child’s doctor.',
     ],
-    safetyFlags: preScreen.safetyFlags,
+    safetyFlags: deduplicateSafetyFlags(preScreen.safetyFlags),
     nextReviewSuggested:
       'Resume sleep routine coaching only after a qualified clinician confirms it is safe to do so.',
   };

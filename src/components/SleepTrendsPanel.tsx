@@ -55,7 +55,7 @@ export default function SleepTrendsPanel({ profile, logs }: SleepTrendsPanelProp
   // Chart data: show up to last 14 logged records in selected range (oldest -> newest)
   const chartRows = useMemo(() => {
     return filteredLogs.slice(-14).map((entry) => {
-      const overnightMin = computeOvernightMinutes(entry.bedtime, entry.wakeTime);
+      const overnightMin = computeOvernightMinutes(entry.bedtime, entry.wakeTime, entry.fellAsleepTime);
       const napMin = getEffectiveNapMinutes(entry);
       const totalMin =
         overnightMin !== null
