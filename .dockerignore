@@ -1,0 +1,16 @@
+node_modules
+dist
+build
+coverage
+.env
+.env.*
+!.env.example
+firebase-applet-config.json
+firebase-debug.log
+*.log
+.DS_Store
+.git
+.aistudio
+tests
+BLUEPRINT.md
+walkthrough.md

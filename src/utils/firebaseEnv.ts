@@ -18,6 +18,23 @@ declare global {
   }
 }
 
+const BLOCKED_PROD_PROJECT_FP = '9dac966a:7dc3605c:b30f189b';
+const BLOCKED_PROD_DATABASE_FP = '287d82c9:a3b909c9:64f1d766';
+const BLOCKED_PROD_AUTHDOMAIN_FP = '7acf1b47:60041871:bcd9d0da';
+
+function identifierFingerprint(value: string): string {
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 5381 >>> 0;
+  let h3 = 0 >>> 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = (((h2 << 5) + h2) ^ c) >>> 0;
+    h3 = (c + (h3 << 6) + (h3 << 16) - h3) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}:${h2.toString(16).padStart(8, '0')}:${h3.toString(16).padStart(8, '0')}`;
+}
+
 const VALID_APP_ENVS: ReadonlySet<AppEnvironment> = new Set([
   'development',
   'staging',
@@ -96,6 +113,25 @@ export function validatePublicFirebaseConfig(
     };
   }
 
+  if (appEnv !== 'production') {
+    const blocked: string[] = [];
+    if (identifierFingerprint(projectId) === BLOCKED_PROD_PROJECT_FP) {
+      blocked.push('projectId');
+    }
+    if (identifierFingerprint(firestoreDatabaseId) === BLOCKED_PROD_DATABASE_FP) {
+      blocked.push('firestoreDatabaseId');
+    }
+    if (identifierFingerprint(authDomain.toLowerCase()) === BLOCKED_PROD_AUTHDOMAIN_FP) {
+      blocked.push('authDomain');
+    }
+    if (blocked.length > 0) {
+      return {
+        ok: false,
+        error: `[${appEnv}] Production Firebase resource(s) (${blocked.join(', ')}) cannot be used in "${appEnv}" environment. Configure a separate non-production Firebase project and database.`,
+      };
+    }
+  }
+
   // Strictly allowlist public Firebase Web SDK fields only (never include server secrets).
   const sanitized: PublicFirebaseConfig = {
     appEnv,
@@ -167,7 +203,22 @@ export function resolveRuntimeFirebaseConfig(
     }
   }
 
-  const allowDevFallback = appEnv === 'development' && !isProdNodeEnv;
+  const explicitEnvOverrides: Record<string, string> = {
+    projectId: trimNonEmpty(env.FIREBASE_PROJECT_ID),
+    firestoreDatabaseId:
+      trimNonEmpty(env.FIREBASE_DATABASE_ID) || trimNonEmpty(env.FIRESTORE_DATABASE_ID),
+    apiKey: trimNonEmpty(env.FIREBASE_API_KEY),
+    authDomain: trimNonEmpty(env.FIREBASE_AUTH_DOMAIN),
+    appId: trimNonEmpty(env.FIREBASE_APP_ID),
+    storageBucket: trimNonEmpty(env.FIREBASE_STORAGE_BUCKET),
+    messagingSenderId: trimNonEmpty(env.FIREBASE_MESSAGING_SENDER_ID),
+    measurementId: trimNonEmpty(env.FIREBASE_MEASUREMENT_ID),
+  };
+
+  const hasExplicitEnvConfig =
+    rawJson.length > 0 || Object.values(explicitEnvOverrides).some((value) => value.length > 0);
+
+  const allowDevFallback = appEnv === 'development' && !isProdNodeEnv && !hasExplicitEnvConfig;
 
   const baseFallback = allowDevFallback
     ? (() => {
@@ -184,18 +235,6 @@ export function resolveRuntimeFirebaseConfig(
   const mergedCandidate: Record<string, unknown> = {
     ...baseFallback,
     ...jsonConfig,
-  };
-
-  const explicitEnvOverrides: Record<string, string> = {
-    projectId: trimNonEmpty(env.FIREBASE_PROJECT_ID),
-    firestoreDatabaseId:
-      trimNonEmpty(env.FIREBASE_DATABASE_ID) || trimNonEmpty(env.FIRESTORE_DATABASE_ID),
-    apiKey: trimNonEmpty(env.FIREBASE_API_KEY),
-    authDomain: trimNonEmpty(env.FIREBASE_AUTH_DOMAIN),
-    appId: trimNonEmpty(env.FIREBASE_APP_ID),
-    storageBucket: trimNonEmpty(env.FIREBASE_STORAGE_BUCKET),
-    messagingSenderId: trimNonEmpty(env.FIREBASE_MESSAGING_SENDER_ID),
-    measurementId: trimNonEmpty(env.FIREBASE_MEASUREMENT_ID),
   };
 
   for (const [key, value] of Object.entries(explicitEnvOverrides)) {
@@ -255,6 +294,11 @@ export function selectFrontendFirebaseConfig(
     input.viteEnv?.PROD === true ||
     trimNonEmpty(input.processEnv?.NODE_ENV).toLowerCase() === 'production';
 
+  const isExplicitDevRuntime =
+    !isProdRuntime &&
+    (input.viteEnv?.DEV === true ||
+      trimNonEmpty(input.processEnv?.NODE_ENV).toLowerCase() === 'development');
+
   if (isProdRuntime && declaredEnv === 'development') {
     throw new Error(
       '[production] Frontend environment "development" is not allowed in a production build or runtime.'
@@ -270,6 +314,11 @@ export function selectFrontendFirebaseConfig(
     if (isProdRuntime && validated.config.appEnv === 'development') {
       throw new Error(
         '[production] Runtime /env-config.js provided appEnv="development", which is forbidden in a production build or runtime.'
+      );
+    }
+    if (isExplicitDevRuntime && validated.config.appEnv === 'production') {
+      throw new Error(
+        '[development] Runtime /env-config.js provided appEnv="production", which is forbidden in a development runtime.'
       );
     }
     return validated.config;

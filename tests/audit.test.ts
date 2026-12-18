@@ -1451,11 +1451,12 @@ describe('N. Phase 3 Audit Enhancements & Section 12 Adaptive Scenarios (A–G)'
   });
 
   it('Scenario E (Insufficient Data) & Scenario G (Medical Warning Signs & Unsafe Markdown Guard)', async () => {
+    const todayLondon = getTodayDateString('Europe/London');
     const sparseRes = await generateAdaptiveSleepReview(
       'uid_audit',
       {
         profile: childProfile,
-        logs: [{ date: '2026-12-08', profileId: 'child_audit', wakeTime: '07:00', bedtime: '21:00', nightWakingsCount: 2 }],
+        logs: [{ date: todayLondon, profileId: 'child_audit', wakeTime: '07:00', bedtime: '21:00', nightWakingsCount: 2 }],
         recommendations: [],
       },
       {
@@ -1472,7 +1473,7 @@ describe('N. Phase 3 Audit Enhancements & Section 12 Adaptive Scenarios (A–G)'
             previousRecommendationsReview: [],
             newRecommendations: [],
             parentActionPlan: [],
-            followUpQuestions: ['How typical was Dec 8 compared to the rest of the week?'],
+            followUpQuestions: ['How typical was that night compared to the rest of the week?'],
             whatToRecordNext: ['Log at least 3–4 nights including nap duration before adjusting.'],
             safetyFlags: [],
             nextReviewSuggested: 'Revisit once 3+ days are logged.',
@@ -3409,6 +3410,222 @@ describe('U. Stage 5C Strict Firebase Environment Isolation & Bundle Protection'
     assert.match(viteConfigSrc, /export default undefined;/);
   });
 });
+
+describe('V. Stage 6B Production-ID Rejection, Environment Separation & Staging Config Verification', () => {
+  const PRODUCTION_FIREBASE_PROJECT_ID = 'gen-lang-client-0398876781';
+  const PRODUCTION_FIRESTORE_DATABASE_ID = 'ai-studio-73b69014-453d-4724-948f-5e87b6663a7f';
+
+  const prodConfig = {
+    projectId: PRODUCTION_FIREBASE_PROJECT_ID,
+    firestoreDatabaseId: PRODUCTION_FIRESTORE_DATABASE_ID,
+    apiKey: 'public-prod-web-key',
+    authDomain: `${PRODUCTION_FIREBASE_PROJECT_ID}.firebaseapp.com`,
+    appId: '1:945530349612:web:9199de08368c131dac4989',
+  };
+
+  const stagingDefaultDbEnv = {
+    APP_ENV: 'staging',
+    NODE_ENV: 'production',
+    FIREBASE_PROJECT_ID: 'lullaby-nest-staging',
+    FIREBASE_DATABASE_ID: '(default)',
+    FIREBASE_API_KEY: 'public-staging-web-key',
+    FIREBASE_AUTH_DOMAIN: 'lullaby-nest-staging.firebaseapp.com',
+    FIREBASE_APP_ID: '1:222:web:staging',
+  };
+
+  it('1. rejects production projectId, databaseId, and authDomain when APP_ENV=staging', () => {
+    const stagingWithProdProject = resolveRuntimeFirebaseConfig({
+      ...stagingDefaultDbEnv,
+      FIREBASE_PROJECT_ID: PRODUCTION_FIREBASE_PROJECT_ID,
+    });
+    assert.equal(stagingWithProdProject.ok, false);
+    if (!stagingWithProdProject.ok) {
+      assert.match(stagingWithProdProject.error, /Production Firebase resource/i);
+    }
+
+    const stagingWithProdDb = resolveRuntimeFirebaseConfig({
+      ...stagingDefaultDbEnv,
+      FIREBASE_DATABASE_ID: PRODUCTION_FIRESTORE_DATABASE_ID,
+    });
+    assert.equal(stagingWithProdDb.ok, false);
+    if (!stagingWithProdDb.ok) {
+      assert.match(stagingWithProdDb.error, /Production Firebase resource/i);
+    }
+
+    const stagingWithProdAuthDomain = resolveRuntimeFirebaseConfig({
+      ...stagingDefaultDbEnv,
+      FIREBASE_AUTH_DOMAIN: `${PRODUCTION_FIREBASE_PROJECT_ID}.firebaseapp.com`,
+    });
+    assert.equal(stagingWithProdAuthDomain.ok, false);
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { VITE_APP_ENV: 'staging', PROD: true },
+          runtimeConfig: { ...prodConfig, appEnv: 'staging' },
+        }),
+      /Production Firebase resource/i
+    );
+  });
+
+  it('2. rejects production projectId and databaseId in development fallback and explicit dev env vars', () => {
+    // Rejects workspace firebase-applet-config.json when it holds production IDs
+    const devFallbackWithProd = resolveRuntimeFirebaseConfig(
+      { NODE_ENV: 'development' },
+      prodConfig
+    );
+    assert.equal(devFallbackWithProd.ok, false);
+    if (!devFallbackWithProd.ok) {
+      assert.match(devFallbackWithProd.error, /Production Firebase resource/i);
+    }
+
+    // Rejects explicit FIREBASE_* pointing to production in development
+    const devExplicitProd = resolveRuntimeFirebaseConfig({
+      NODE_ENV: 'development',
+      APP_ENV: 'development',
+      FIREBASE_PROJECT_ID: PRODUCTION_FIREBASE_PROJECT_ID,
+      FIREBASE_DATABASE_ID: PRODUCTION_FIRESTORE_DATABASE_ID,
+      FIREBASE_API_KEY: 'public-prod-web-key',
+      FIREBASE_AUTH_DOMAIN: `${PRODUCTION_FIREBASE_PROJECT_ID}.firebaseapp.com`,
+      FIREBASE_APP_ID: '1:945530349612:web:9199de08368c131dac4989',
+    });
+    assert.equal(devExplicitProd.ok, false);
+
+    // Frontend refuses production config in development (both fallback and runtimeConfig)
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { DEV: true, PROD: false },
+          devFallbackConfig: prodConfig,
+        }),
+      /Production Firebase resource/i
+    );
+
+    assert.throws(
+      () =>
+        selectFrontendFirebaseConfig({
+          viteEnv: { DEV: true, PROD: false },
+          runtimeConfig: { ...prodConfig, appEnv: 'production' },
+        }),
+      /forbidden in a development runtime/i
+    );
+  });
+
+  it('3. permits staging with lullaby-nest-staging and (default) database, and permits explicit production in APP_ENV=production', () => {
+    const stagingRes = resolveRuntimeFirebaseConfig(stagingDefaultDbEnv);
+    assert.equal(stagingRes.ok, true);
+    if (stagingRes.ok) {
+      assert.equal(stagingRes.config.appEnv, 'staging');
+      assert.equal(stagingRes.config.projectId, 'lullaby-nest-staging');
+      assert.equal(stagingRes.config.firestoreDatabaseId, '(default)');
+
+      const frontendStaging = selectFrontendFirebaseConfig({
+        viteEnv: { VITE_APP_ENV: 'staging', PROD: true },
+        runtimeConfig: stagingRes.config,
+      });
+      assert.equal(frontendStaging.projectId, 'lullaby-nest-staging');
+      assert.equal(frontendStaging.firestoreDatabaseId, '(default)');
+    }
+
+    const prodRes = resolveRuntimeFirebaseConfig({
+      APP_ENV: 'production',
+      NODE_ENV: 'production',
+      FIREBASE_PROJECT_ID: prodConfig.projectId,
+      FIREBASE_DATABASE_ID: prodConfig.firestoreDatabaseId,
+      FIREBASE_API_KEY: prodConfig.apiKey,
+      FIREBASE_AUTH_DOMAIN: prodConfig.authDomain,
+      FIREBASE_APP_ID: prodConfig.appId,
+    });
+    assert.equal(prodRes.ok, true);
+    if (prodRes.ok) {
+      assert.equal(prodRes.config.appEnv, 'production');
+      assert.equal(prodRes.config.projectId, PRODUCTION_FIREBASE_PROJECT_ID);
+      assert.equal(prodRes.config.firestoreDatabaseId, PRODUCTION_FIRESTORE_DATABASE_ID);
+    }
+  });
+
+  it('4. configures firebase.json, .firebaserc, firestore.indexes.json, Dockerfile, and .dockerignore strictly for isolated staging', () => {
+    const firebaseJson = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'firebase.json'), 'utf8')
+    );
+    assert.ok(Array.isArray(firebaseJson.firestore));
+    assert.equal(firebaseJson.firestore.length, 1);
+    assert.equal(firebaseJson.firestore[0].database, '(default)');
+    assert.equal(firebaseJson.firestore[0].rules, 'firestore.rules');
+    assert.equal(firebaseJson.firestore[0].indexes, 'firestore.indexes.json');
+
+    const firebaserc = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), '.firebaserc'), 'utf8')
+    );
+    assert.equal(firebaserc.projects?.staging, 'lullaby-nest-staging');
+    assert.equal(firebaserc.projects?.default, undefined);
+    assert.equal(
+      JSON.stringify(firebaserc).includes(PRODUCTION_FIREBASE_PROJECT_ID),
+      false
+    );
+
+    const indexesJson = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'firestore.indexes.json'), 'utf8')
+    );
+    assert.deepEqual(indexesJson, { indexes: [], fieldOverrides: [] });
+
+    const dockerignore = fs.readFileSync(
+      path.resolve(process.cwd(), '.dockerignore'),
+      'utf8'
+    );
+    assert.match(dockerignore, /^firebase-applet-config\.json$/m);
+    assert.match(dockerignore, /^\.env\.\*$/m);
+
+    const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    );
+    assert.equal(pkg.scripts?.start, 'node dist/server.cjs');
+    assert.match(dockerfile, /RUN npm run build/);
+    assert.match(dockerfile, /ENV NODE_ENV=production/);
+    assert.match(dockerfile, /CMD \["node", "dist\/server\.cjs"\]/);
+    assert.equal(dockerfile.includes('firebase-applet-config.json'), false);
+  });
+
+  it('5. isolates explicit dev FIREBASE_* overrides from fallback optional fields and handles dev Firebase rejection without crashing preview', () => {
+    const devSparkRes = resolveRuntimeFirebaseConfig(
+      {
+        NODE_ENV: 'development',
+        APP_ENV: 'development',
+        FIREBASE_PROJECT_ID: 'lullaby-nest-dev-spark',
+        FIREBASE_DATABASE_ID: '(default)',
+        FIREBASE_API_KEY: 'public-spark-dev-key',
+        FIREBASE_AUTH_DOMAIN: 'lullaby-nest-dev-spark.firebaseapp.com',
+        FIREBASE_APP_ID: '1:555:web:sparkdev',
+      },
+      {
+        ...prodConfig,
+        storageBucket: `${PRODUCTION_FIREBASE_PROJECT_ID}.firebasestorage.app`,
+        messagingSenderId: '945530349612',
+      }
+    );
+    assert.equal(devSparkRes.ok, true);
+    if (devSparkRes.ok) {
+      assert.equal(devSparkRes.config.projectId, 'lullaby-nest-dev-spark');
+      assert.equal(devSparkRes.config.firestoreDatabaseId, '(default)');
+      assert.equal(devSparkRes.config.storageBucket, undefined);
+      assert.equal(devSparkRes.config.messagingSenderId, undefined);
+    }
+
+    const mainTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/main.tsx'), 'utf8');
+    assert.match(mainTsx, /await import\(['"]\.\/AppRouter\.tsx['"]\)/);
+    assert.match(mainTsx, /DevLocalFallbackApp/);
+
+    const fallbackApp = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/DevLocalFallbackApp.tsx'),
+      'utf8'
+    );
+    assert.equal(fallbackApp.includes('../firebase'), false);
+    assert.equal(fallbackApp.includes(PRODUCTION_FIREBASE_PROJECT_ID), false);
+    assert.equal(fallbackApp.includes(PRODUCTION_FIRESTORE_DATABASE_ID), false);
+  });
+});
+
 
 
 
