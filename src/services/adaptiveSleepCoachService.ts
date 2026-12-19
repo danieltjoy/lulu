@@ -9,6 +9,7 @@ import {
 import {
   AdaptiveSleepReviewOutput,
   buildMedicalEscalationReview,
+  containsUnsafeSleepAdvice,
   validateAndSanitizeAdaptiveReviewJson,
 } from "../utils/adaptiveSafety.ts";
 import { getPronounDirective } from "../utils/sleepValidation.ts";
@@ -333,6 +334,8 @@ ${ctx.missingInformation.length > 0 ? ctx.missingInformation.join("\n") : "No ma
 [PROVENANCE: PARENT-REPORTED OBSERVATIONS]
 Current parent focus / concern: ${ctx.parentConcerns}
 Medical pre-screen signals: ${ctx.medicalPreScreen.hasNonUrgentMedicalConcern ? ctx.medicalPreScreen.matchedSignals.join("; ") : "None flagged pre-generation."}
+${ctx.safetyGate.hasNonUrgentMedicalConcern ? "MANDATORY CONSULT NOTICE: Because non-urgent health concerns remain noted, avoid recommending crying-based settling, full extinction, night weaning, or schedule compression. Include pediatrician consultation guidance in safetyFlags and next steps." : ""}
+${ctx.safetyGate.reportedResolvedFlags.length > 0 ? `Previously noted (parent-reported clinician clearance, unverified): ${ctx.safetyGate.reportedResolvedFlags.map((f) => `${f.label} (${f.latestStatusUpdateDate || "date unavailable"})`).join("; ")}. Do not alarm unnecessarily; retain briefly as history.` : ""}
 </parent_concerns>`;
 
   return { systemInstruction, prompt };
@@ -462,14 +465,37 @@ export async function generateAdaptiveSleepReview(
     limitations: backendLimitations,
   };
 
-  // Immediate deterministic medical red-flag escalation gate (never sends routine sleep coaching)
-  if (ctx.medicalPreScreen.hasUrgentRedFlag) {
+  // Immediate deterministic medical safety gate (never sends routine sleep coaching or checks cache)
+  if (ctx.safetyGate.hasUrgentRedFlag) {
+    const unresolvedUrgent = ctx.safetyGate.unresolvedFlags.filter((f) => f.severity === "urgent_medical");
+    const unattributedOnly =
+      ctx.safetyGate.unattributedEscalation &&
+      unresolvedUrgent.every((f) => f.status === "prior_escalation_unattributed");
+    const hasStoppedWithoutClearance = unresolvedUrgent.some(
+      (f) => f.status === "symptom_reported_stopped_unverified"
+    );
+    const hasOnlyHistorical =
+      unresolvedUrgent.length > 0 &&
+      unresolvedUrgent.every((f) => f.status === "unresolved_historical");
+
+    const summaryText = unattributedOnly
+      ? `A previous escalation record paused sleep coaching for ${ctx.profile.toddlerName}, but no specific symptom details were attached to that record. Routine behavioural sleep coaching remains paused as a precaution pending review.`
+      : hasStoppedWithoutClearance
+        ? `${ctx.profile.toddlerName}'s records include an urgent symptom reported as stopped without reported clinician clearance. Routine sleep coaching remains paused until a pediatrician confirms it is safe to resume.`
+        : hasOnlyHistorical
+          ? `An earlier record for ${ctx.profile.toddlerName} noted potential urgent health warning signs without confirmed clinician clearance. Routine behavioural sleep coaching remains paused pending review.`
+          : undefined;
+
     return {
       review: buildMedicalEscalationReview(
         ctx.profile.toddlerName,
         targetSlice.recordsAnalysed,
         ctx.medicalPreScreen,
-        backendDataQuality
+        backendDataQuality,
+        {
+          unattributedEscalation: unattributedOnly,
+          summaryText,
+        }
       ),
       context: ctx,
       modelUsed: "deterministic_medical_guardrail",
@@ -549,6 +575,24 @@ export async function generateAdaptiveSleepReview(
             : "AI adaptive review failed schema or safety validation."
         );
       }
+
+      const activeConcernKeys = ctx.safetyGate.unresolvedFlags.map((f) => f.signalKey);
+      const aggravatingCode = containsUnsafeSleepAdvice(
+        JSON.stringify(validated.data),
+        { activeConcernKeys }
+      );
+      if (aggravatingCode) {
+        throw new Error(`AI response failed pediatric safety validation (${aggravatingCode}).`);
+      }
+
+      // Ensure deterministic pre-screen flags remain present (urgent-first, capped at 12 per firestore.rules).
+      const mergedFlags = [...ctx.medicalPreScreen.safetyFlags];
+      for (const f of validated.data.safetyFlags) {
+        if (!mergedFlags.some((m) => m.severity === f.severity && m.message.toLowerCase() === f.message.toLowerCase())) {
+          mergedFlags.push(f);
+        }
+      }
+      validated.data.safetyFlags = mergedFlags.slice(0, 12);
 
       reviewCache.set(cacheKey, {
         expiresAt: Date.now() + CACHE_TTL_MS,

@@ -13,6 +13,8 @@ import { auth } from '../firebase';
 import {
   AssessmentRecord,
   ChildProfileRecord,
+  formatTimestampDate,
+  getTodayDateString,
   SleepLogEntry,
 } from '../utils/sleepProfileAnalytics';
 import {
@@ -24,6 +26,7 @@ import {
   RecommendationStatus,
   SleepReviewRecord,
 } from '../utils/adaptiveSafety';
+import { buildHistoricalSafetyDigest } from '../utils/medicalSafetyGate';
 import { analyzeSleepPatterns, PeriodSleepMetrics } from '../services/sleepPatternAnalyzer';
 import { requestAdaptiveSleepReview } from '../services/geminiService';
 import {
@@ -35,6 +38,7 @@ interface SleepProgressReviewPanelProps {
   userId: string;
   profile: ChildProfileRecord;
   logs: SleepLogEntry[];
+  hasMoreLogs?: boolean;
   assessments: AssessmentRecord[];
   plans: any[];
   recommendations: RecommendationRecord[];
@@ -72,6 +76,7 @@ export default function SleepProgressReviewPanel({
   userId,
   profile,
   logs,
+  hasMoreLogs,
   assessments,
   plans,
   recommendations,
@@ -112,6 +117,7 @@ export default function SleepProgressReviewPanel({
     inFlightRef.current = false;
     setLoading(false);
     setStatusMessage(null);
+    setParentConcerns('');
     setActiveReview(reviews.length > 0 ? reviews[0] : null);
     setErrorMsg(null);
   }, [profile.id]);
@@ -167,10 +173,7 @@ export default function SleepProgressReviewPanel({
             markerIdx !== -1
               ? rawContent.slice(markerIdx + 'PREMIUM_CONTENT_START'.length).replace(/^=+\s*/g, '').trim()
               : rawContent;
-          const createdAtLabel =
-            p.createdAt?.toDate && typeof p.createdAt.toDate === 'function'
-              ? p.createdAt.toDate().toISOString().slice(0, 10)
-              : undefined;
+          const createdAtLabel = formatTimestampDate(p.createdAt, profile.timezone) || undefined;
           return {
             id: p.id,
             profileId: p.profileId,
@@ -180,7 +183,7 @@ export default function SleepProgressReviewPanel({
             excerpt: (actionablePart || rawContent).slice(0, 800),
           };
         }),
-    [plans, profile.id]
+    [plans, profile.id, profile.timezone]
   );
 
   const handleRunReview = async () => {
@@ -203,6 +206,14 @@ export default function SleepProgressReviewPanel({
       }
       const idToken = await currentUser.getIdToken();
 
+      const { digest: historicalSafetyDigest, coverage: safetyCoverage } =
+        buildHistoricalSafetyDigest(logs, {
+          hasMoreUnfetchedLogs: hasMoreLogs ?? 'unknown',
+        });
+      const prevReviewDate = reviews[0]
+        ? formatTimestampDate(reviews[0].createdAt, targetProfile.timezone) || undefined
+        : undefined;
+
       const payload = {
         profile: {
           ...targetProfile,
@@ -215,13 +226,20 @@ export default function SleepProgressReviewPanel({
         previousPlans: childPlansSummary,
         previousReviewSummary: reviews[0]
           ? {
+              ...(reviews[0].id ? { id: reviews[0].id } : {}),
+              ...(prevReviewDate ? { observedDate: prevReviewDate } : {}),
               childContextSummary: reviews[0].childContextSummary,
               coachMode: reviews[0].coachMode,
               nextReviewSuggested: reviews[0].nextReviewSuggested,
+              ...(reviews[0].progressSummary?.areasNeedingAttention?.length
+                ? { areasNeedingAttention: reviews[0].progressSummary.areasNeedingAttention.slice(0, 10) }
+                : {}),
             }
           : null,
         parentConcerns: parentConcerns.trim() || targetProfile.primaryChallenge || '',
         analysisWindow,
+        ...(historicalSafetyDigest.length > 0 ? { historicalSafetyDigest } : {}),
+        safetyCoverage,
       };
 
       const { review, patternSummary } = await requestAdaptiveSleepReview(
@@ -258,6 +276,7 @@ export default function SleepProgressReviewPanel({
         {
           parentConcerns: parentConcerns.trim() || undefined,
           sourcePlanId: targetProfile.latestPlanId,
+          profileTimezone: targetProfile.timezone,
           existingRecommendationIds,
           existingRecommendationStatuses,
         }
@@ -268,7 +287,7 @@ export default function SleepProgressReviewPanel({
       }
 
       const nowDate = { toDate: () => new Date() };
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = getTodayDateString(targetProfile.timezone);
       const savedReviewRecord: SleepReviewRecord = {
         ...review,
         id: reviewId,
@@ -337,7 +356,7 @@ export default function SleepProgressReviewPanel({
   ) => {
     if (!rec.id) return;
     setUpdatingRecId(rec.id);
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getTodayDateString(profile.timezone);
     try {
       await updateRecommendationTracking(
         rec.id,
@@ -531,9 +550,8 @@ export default function SleepProgressReviewPanel({
           {reviews.slice(0, 6).map((rev, idx) => {
             const isSelected = activeReview?.id === rev.id;
             const dateText =
-              rev.createdAt?.toDate && typeof rev.createdAt.toDate === 'function'
-                ? rev.createdAt.toDate().toLocaleDateString()
-                : `Review #${reviews.length - idx}`;
+              formatTimestampDate(rev.createdAt, profile.timezone) ||
+              `Review #${reviews.length - idx}`;
             return (
               <button
                 key={rev.id || idx}

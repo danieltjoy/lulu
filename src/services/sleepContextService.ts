@@ -4,7 +4,9 @@ import {
   ChildProfileRecord,
   SleepLogEntry,
   calculateAgeMonthsFromDob,
+  filterSleepLogsByRange,
   formatTimestampDate,
+  getTodayDateString,
   validateChildProfileInput,
   validateSleepLogInput,
 } from '../utils/sleepProfileAnalytics.ts';
@@ -17,14 +19,23 @@ import {
   AdaptiveSleepReviewOutput,
   MedicalPreScreenResult,
   RecommendationRecord,
-  screenInputForMedicalRedFlags,
 } from '../utils/adaptiveSafety.ts';
 import {
+  HistoricalSafetyDigestEntry,
+  MedicalSafetyGateResult,
+  buildAdaptiveReviewSafetyInput,
+  evaluateMedicalSafetyGate,
+  validateHistoricalSafetyDigest,
+} from '../utils/medicalSafetyGate.ts';
+import {
+  LivingSafetyCoverage,
   STRICT_HHMM_REGEX,
   findUnexpectedKeys,
+  isValidCalendarDate,
   isValidIdString,
   isValidTimestampLike,
   sanitizePromptText,
+  sanitizePromptTextNoTruncate,
 } from '../utils/sleepValidation.ts';
 import {
   SleepPatternAnalysisReport,
@@ -48,12 +59,47 @@ export interface AdaptiveReviewRequestPayload {
   logs: SleepLogEntry[];
   recommendations: RecommendationRecord[];
   previousPlans?: PlanSummaryForContext[];
-  previousReviewSummary?: Pick<
+  previousReviewSummary?: (Pick<
     AdaptiveSleepReviewOutput,
     'childContextSummary' | 'coachMode' | 'nextReviewSuggested'
-  > | null;
+  > & {
+    id?: string;
+    observedDate?: string;
+    areasNeedingAttention?: string[];
+  }) | null;
   parentConcerns?: string;
   analysisWindow?: 'last_7_days' | 'last_14_days' | 'last_30_days';
+  historicalSafetyDigest?: HistoricalSafetyDigestEntry[];
+  safetyCoverage?: LivingSafetyCoverage;
+  rawSafetyFields?: {
+    parentConcerns?: string;
+    initialAssessment?: {
+      problem?: string;
+      resettleMethod?: string;
+      emotionalState?: string;
+    } | null;
+    latestAssessment?: {
+      problem?: string;
+      resettleMethod?: string;
+      emotionalState?: string;
+    } | null;
+    logTexts?: Array<{
+      id?: string;
+      date?: string;
+      parentNotes?: string;
+      notableChanges?: string;
+      fallingAsleepBehavior?: string;
+      resettledWith?: string;
+    }>;
+    recommendationTexts?: Array<{
+      id?: string;
+      title?: string;
+      description?: string;
+      reason?: string;
+      parentComment?: string;
+    }>;
+    truncatedFields?: string[];
+  };
 }
 
 export interface NormalizedChildSleepContext {
@@ -80,6 +126,7 @@ export interface NormalizedChildSleepContext {
   missingInformation: string[];
   patterns: SleepPatternAnalysisReport;
   medicalPreScreen: MedicalPreScreenResult;
+  safetyGate: MedicalSafetyGateResult;
 }
 
 const ADAPTIVE_REVIEW_TOP_LEVEL_KEYS = new Set([
@@ -92,6 +139,8 @@ const ADAPTIVE_REVIEW_TOP_LEVEL_KEYS = new Set([
   'previousReviewSummary',
   'parentConcerns',
   'analysisWindow',
+  'historicalSafetyDigest',
+  'safetyCoverage',
 ]);
 
 const ASSESSMENT_ALLOWED_KEYS = new Set([
@@ -150,9 +199,19 @@ const PREVIOUS_PLAN_ALLOWED_KEYS = new Set([
 ]);
 
 const PREVIOUS_REVIEW_SUMMARY_KEYS = new Set([
+  'id',
+  'observedDate',
   'childContextSummary',
   'coachMode',
   'nextReviewSuggested',
+  'areasNeedingAttention',
+]);
+
+const SAFETY_COVERAGE_ALLOWED_KEYS = new Set([
+  'clientLogsScannedCount',
+  'oldestScannedDate',
+  'hasMoreUnfetchedLogs',
+  'digestTruncated',
 ]);
 
 function validateAssessmentForContext(
@@ -337,6 +396,8 @@ export function validateAdaptiveReviewPayload(
   }
 
   const validatedLogs: SleepLogEntry[] = [];
+  const rawLogTexts: NonNullable<NonNullable<AdaptiveReviewRequestPayload['rawSafetyFields']>['logTexts']> = [];
+  const truncatedFields: string[] = [];
   const seenLogIds = new Set<string>();
   const seenLogProfileIds = new Set<string>();
 
@@ -372,6 +433,24 @@ export function validateAdaptiveReviewPayload(
       if (seenLogProfileIds.size > 1) {
         return { ok: false, status: 400, error: 'Sleep logs cannot mix multiple child profiles in a single request.' };
       }
+    }
+    if (rawLog && typeof rawLog === 'object') {
+      const rawParentNotes = sanitizePromptTextNoTruncate(rawLog.parentNotes);
+      const rawNotableChanges = sanitizePromptTextNoTruncate(rawLog.notableChanges);
+      const rawFallingAsleep = sanitizePromptTextNoTruncate(rawLog.fallingAsleepBehavior);
+      const rawResettledWith = sanitizePromptTextNoTruncate(rawLog.resettledWith);
+      if (rawParentNotes.length > 500) truncatedFields.push('logs.parentNotes');
+      if (rawNotableChanges.length > 300) truncatedFields.push('logs.notableChanges');
+      if (rawFallingAsleep.length > 200) truncatedFields.push('logs.fallingAsleepBehavior');
+      if (rawResettledWith.length > 300) truncatedFields.push('logs.resettledWith');
+      rawLogTexts.push({
+        id: check.data.id,
+        date: check.data.date,
+        ...(rawParentNotes ? { parentNotes: rawParentNotes } : {}),
+        ...(rawNotableChanges ? { notableChanges: rawNotableChanges } : {}),
+        ...(rawFallingAsleep ? { fallingAsleepBehavior: rawFallingAsleep } : {}),
+        ...(rawResettledWith ? { resettledWith: rawResettledWith } : {}),
+      });
     }
     validatedLogs.push(check.data);
   }
@@ -551,6 +630,12 @@ export function validateAdaptiveReviewPayload(
     if (prExtra.length > 0) {
       return { ok: false, status: 400, error: `Unsupported field(s) in previousReviewSummary: ${prExtra.join(', ')}.` };
     }
+    if (pr.id !== undefined && pr.id !== '' && !isValidIdString(pr.id)) {
+      return { ok: false, status: 400, error: 'previousReviewSummary.id is invalid.' };
+    }
+    if (pr.observedDate !== undefined && pr.observedDate !== '' && !isValidCalendarDate(pr.observedDate)) {
+      return { ok: false, status: 400, error: 'previousReviewSummary.observedDate must be a valid YYYY-MM-DD date.' };
+    }
     if (pr.coachMode !== undefined && !ALLOWED_COACH_ACTIONS.includes(pr.coachMode as any)) {
       return { ok: false, status: 400, error: 'previousReviewSummary.coachMode is invalid.' };
     }
@@ -560,10 +645,58 @@ export function validateAdaptiveReviewPayload(
     if (pr.nextReviewSuggested !== undefined && (typeof pr.nextReviewSuggested !== 'string' || pr.nextReviewSuggested.length > 300)) {
       return { ok: false, status: 400, error: 'previousReviewSummary.nextReviewSuggested must be a string within 300 characters.' };
     }
+    if (
+      pr.areasNeedingAttention !== undefined &&
+      (!Array.isArray(pr.areasNeedingAttention) ||
+        pr.areasNeedingAttention.length > 10 ||
+        pr.areasNeedingAttention.some((x) => typeof x !== 'string' || x.length > 300))
+    ) {
+      return { ok: false, status: 400, error: 'previousReviewSummary.areasNeedingAttention must be an array of up to 10 strings.' };
+    }
     validatedPrevReview = pr as AdaptiveReviewRequestPayload['previousReviewSummary'];
   } else {
     validatedPrevReview = body.previousReviewSummary as null | undefined;
   }
+
+  let validatedDigest: HistoricalSafetyDigestEntry[] | undefined;
+  if (body.historicalSafetyDigest !== undefined) {
+    const digestCheck = validateHistoricalSafetyDigest(body.historicalSafetyDigest);
+    if (!digestCheck.ok) {
+      return { ok: false, status: 400, error: 'error' in digestCheck ? digestCheck.error : 'Invalid historicalSafetyDigest.' };
+    }
+    validatedDigest = digestCheck.data;
+  }
+
+  let validatedCoverage: LivingSafetyCoverage | undefined;
+  if (body.safetyCoverage !== undefined) {
+    if (!body.safetyCoverage || typeof body.safetyCoverage !== 'object' || Array.isArray(body.safetyCoverage)) {
+      return { ok: false, status: 400, error: 'safetyCoverage must be an object.' };
+    }
+    const cov = body.safetyCoverage as Record<string, unknown>;
+    const bad = findUnexpectedKeys(cov, SAFETY_COVERAGE_ALLOWED_KEYS);
+    if (bad.length > 0) {
+      return { ok: false, status: 400, error: `Unsupported field(s) in safetyCoverage: ${bad.join(', ')}.` };
+    }
+    validatedCoverage = {
+      ...(typeof cov.clientLogsScannedCount === 'number' && Number.isFinite(cov.clientLogsScannedCount) && cov.clientLogsScannedCount >= 0
+        ? { clientLogsScannedCount: Math.round(cov.clientLogsScannedCount) }
+        : {}),
+      ...(typeof cov.oldestScannedDate === 'string' && isValidCalendarDate(cov.oldestScannedDate)
+        ? { oldestScannedDate: cov.oldestScannedDate }
+        : {}),
+      ...(typeof cov.hasMoreUnfetchedLogs === 'boolean' || cov.hasMoreUnfetchedLogs === 'unknown'
+        ? { hasMoreUnfetchedLogs: cov.hasMoreUnfetchedLogs }
+        : {}),
+      ...(typeof cov.digestTruncated === 'boolean' ? { digestTruncated: cov.digestTruncated } : {}),
+    };
+  }
+
+  const rawParentConcerns = sanitizePromptTextNoTruncate(body.parentConcerns);
+  if (rawParentConcerns.length > 800) truncatedFields.push('parentConcerns');
+  if (sanitizePromptTextNoTruncate(initCheck.data?.problem).length > 1000) truncatedFields.push('initialAssessment.problem');
+  if (sanitizePromptTextNoTruncate(initCheck.data?.resettleMethod).length > 300) truncatedFields.push('initialAssessment.resettleMethod');
+  if (sanitizePromptTextNoTruncate(latestCheck.data?.problem).length > 1000) truncatedFields.push('latestAssessment.problem');
+  if (sanitizePromptTextNoTruncate(latestCheck.data?.resettleMethod).length > 300) truncatedFields.push('latestAssessment.resettleMethod');
 
   return {
     ok: true,
@@ -577,6 +710,34 @@ export function validateAdaptiveReviewPayload(
       ...(validatedPrevReview !== undefined ? { previousReviewSummary: validatedPrevReview } : {}),
       ...(typeof body.parentConcerns === 'string' ? { parentConcerns: body.parentConcerns } : {}),
       ...(validatedWindow ? { analysisWindow: validatedWindow } : {}),
+      ...(validatedDigest && validatedDigest.length > 0 ? { historicalSafetyDigest: validatedDigest } : {}),
+      ...(validatedCoverage ? { safetyCoverage: validatedCoverage } : {}),
+      rawSafetyFields: {
+        ...(rawParentConcerns ? { parentConcerns: rawParentConcerns } : {}),
+        initialAssessment: initCheck.data
+          ? {
+              problem: sanitizePromptTextNoTruncate(initCheck.data.problem) || undefined,
+              resettleMethod: sanitizePromptTextNoTruncate(initCheck.data.resettleMethod) || undefined,
+              emotionalState: sanitizePromptTextNoTruncate(initCheck.data.emotionalState) || undefined,
+            }
+          : null,
+        latestAssessment: latestCheck.data
+          ? {
+              problem: sanitizePromptTextNoTruncate(latestCheck.data.problem) || undefined,
+              resettleMethod: sanitizePromptTextNoTruncate(latestCheck.data.resettleMethod) || undefined,
+              emotionalState: sanitizePromptTextNoTruncate(latestCheck.data.emotionalState) || undefined,
+            }
+          : null,
+        logTexts: rawLogTexts,
+        recommendationTexts: validatedRecs.map((r) => ({
+          id: r.id,
+          title: sanitizePromptTextNoTruncate(r.title) || undefined,
+          description: sanitizePromptTextNoTruncate(r.description) || undefined,
+          reason: sanitizePromptTextNoTruncate(r.reason) || undefined,
+          parentComment: sanitizePromptTextNoTruncate(r.parentComment) || undefined,
+        })),
+        truncatedFields: Array.from(new Set(truncatedFields)),
+      },
     },
   };
 }
@@ -600,9 +761,16 @@ function clampLog(raw: SleepLogEntry, profileId?: string): SleepLogEntry | null 
   };
 }
 
-function summarizeAssessment(assm?: AssessmentRecord | null, label = 'Assessment'): string {
+function summarizeAssessment(
+  assm?: AssessmentRecord | null,
+  label = 'Assessment',
+  timezone?: string
+): string {
   if (!assm) return `${label}: Not recorded.`;
-  const dt = formatTimestampDate(assm.createdAt) || sanitizePromptText(typeof assm.createdAt === 'string' ? assm.createdAt : '', 40) || 'Date unknown';
+  const dt =
+    formatTimestampDate(assm.createdAt, timezone) ||
+    sanitizePromptText(typeof assm.createdAt === 'string' ? assm.createdAt : '', 40) ||
+    'Date unknown';
   return `${label} (${dt}): Wake ${assm.wakeTime || 'unknown'}, Bed ${assm.bedtime || 'unknown'}, Naps ${typeof assm.naps === 'number' ? assm.naps : 'unknown'}, Wakings ${typeof assm.nightWakings === 'number' ? assm.nightWakings : 'unknown'}/night, Resettling "${sanitizePromptText(assm.resettleMethod, 200) || 'unknown'}", Concern "${sanitizePromptText(assm.problem, 400) || 'none stated'}".`;
 }
 
@@ -629,7 +797,10 @@ export function buildChildSleepContext(
     return { ok: false, error: "Child's name is required." };
   }
 
-  const dobCalc = p.dateOfBirth ? calculateAgeMonthsFromDob(p.dateOfBirth) : null;
+  const resolvedTimezone = sanitizePromptText(p.timezone, 64) || 'UTC';
+  const dobCalc = p.dateOfBirth
+    ? calculateAgeMonthsFromDob(p.dateOfBirth, undefined, resolvedTimezone)
+    : null;
   const resolvedAgeMonths = dobCalc
     ? dobCalc.ageMonths
     : Math.min(120, Math.max(1, Math.round(Number(p.ageMonths) || 24)));
@@ -645,7 +816,7 @@ export function buildChildSleepContext(
     toddlerName,
     ageMonths: resolvedAgeMonths,
     gender,
-    timezone: sanitizePromptText(p.timezone, 64) || 'UTC',
+    timezone: resolvedTimezone,
     baselineWakeTime: sanitizePromptText(p.baselineWakeTime, 10),
     baselineBedtime: sanitizePromptText(p.baselineBedtime, 10),
     napSchedule: sanitizePromptText(p.napSchedule, 120) || undefined,
@@ -688,10 +859,17 @@ export function buildChildSleepContext(
 
   const patterns = analyzeSleepPatterns(boundedLogs, normalizedProfile);
 
-  let olderLogsSummary = 'No older logs prior to the recent 14-day window.';
+  let olderLogsSummary = 'No older logs prior to the most recent 14 recorded entries.';
   if (olderLogs.length > 0) {
-    const olderSlice = analyzeSleepPatterns(olderLogs, normalizedProfile, olderLogs[olderLogs.length - 1].date);
-    olderLogsSummary = `Older history (${olderLogs[0].date} to ${olderLogs[olderLogs.length - 1].date}, ${olderLogs.length} deduplicated record(s)): avg bed ${olderSlice.last30Days.averageBedtime ?? 'Unknown'}, avg wake ${olderSlice.last30Days.averageWakeTime ?? 'Unknown'}, avg wakings ${olderSlice.last30Days.averageNightWakings ?? 'Unknown'}/night, nap days=${olderSlice.last30Days.napRecordedCount}, skipped=${olderSlice.last30Days.napSkippedCount}.`;
+    const olderAnchor = olderLogs[olderLogs.length - 1].date;
+    const olderSlice = analyzeSleepPatterns(olderLogs, normalizedProfile, olderAnchor).last30Days;
+    const older30Logs = filterSleepLogsByRange(olderLogs, '30d', undefined, undefined, olderAnchor);
+    const sliceStart = older30Logs[0]?.date ?? olderSlice.windowStart;
+    const sliceEnd = older30Logs[older30Logs.length - 1]?.date ?? olderSlice.windowEnd;
+    const excludedCount = Math.max(0, olderLogs.length - olderSlice.recordsAnalysed);
+    const scopeNote =
+      excludedCount > 0 ? `; ${excludedCount} earlier record(s) outside this 30-day slice omitted` : '';
+    olderLogsSummary = `Older history (30-day slice ${sliceStart} to ${sliceEnd}, ${olderSlice.recordsAnalysed} deduplicated record(s)${scopeNote}): avg bed ${olderSlice.averageBedtime ?? 'Unknown'}, avg wake ${olderSlice.averageWakeTime ?? 'Unknown'}, avg wakings ${olderSlice.averageNightWakings ?? 'Unknown'}/night, nap days=${olderSlice.napRecordedCount}, skipped=${olderSlice.napSkippedCount}.`;
   }
 
   const dailyObservationsSummary = recentLogsDetailed
@@ -721,7 +899,7 @@ export function buildChildSleepContext(
       parentFeedback: sanitizePromptText(r.parentFeedback, 32) || 'not_reported',
       parentComment: sanitizePromptText(r.parentComment, 240) || 'None',
       reviewDate: sanitizePromptText(r.reviewDate, 40) || 'Not reviewed yet',
-      createdDate: formatTimestampDate(r.createdAt) || 'Unknown',
+      createdDate: formatTimestampDate(r.createdAt, normalizedProfile.timezone) || 'Unknown',
     }));
 
   const previousPlansSummary = (Array.isArray(payload.previousPlans) ? payload.previousPlans : [])
@@ -780,58 +958,170 @@ export function buildChildSleepContext(
     );
   }
 
-  const initialProblem = sanitizePromptText(payload.initialAssessment?.problem, 1000);
-  const initialResettle = sanitizePromptText(payload.initialAssessment?.resettleMethod, 300);
-  const latestProblem = sanitizePromptText(payload.latestAssessment?.problem, 1000);
-  const latestResettle = sanitizePromptText(payload.latestAssessment?.resettleMethod, 300);
-
-  // Deterministic medical red-flag pre-screening across current parent-submitted text,
-  // latest reassessment, and initial assessment fields (preserving profile isolation & resolution checks).
-  const currentTextsToScreen: Array<string | undefined> = [
-    parentConcerns,
-    normalizedProfile.primaryChallenge,
-    normalizedProfile.sleepEnvironment,
-    latestProblem || undefined,
-    latestResettle || undefined,
-    ...recentLogsDetailed.flatMap((l) => [l.parentNotes, l.notableChanges, l.fallingAsleepBehavior, l.resettledWith]),
-    ...recommendationsContext.map((r) => r.parentComment),
-  ];
-
-  const initialAssessmentTexts: Array<string | undefined> = [
-    initialProblem || undefined,
-    initialResettle || undefined,
-  ];
-
-  const currentPreScreen = screenInputForMedicalRedFlags(currentTextsToScreen);
-  const initialPreScreen = screenInputForMedicalRedFlags(initialAssessmentTexts);
-
-  // If urgent/consult signals exist only in an older initialAssessment while a separate latestAssessment exists
-  // (and were not explicitly marked resolved/negated), keep screening conservative and flag status as unclear.
-  const hasOnlyHistoricalInitialSignal =
-    !currentPreScreen.hasUrgentRedFlag &&
-    !currentPreScreen.hasNonUrgentMedicalConcern &&
-    (initialPreScreen.hasUrgentRedFlag || initialPreScreen.hasNonUrgentMedicalConcern);
-
-  if (hasOnlyHistoricalInitialSignal) {
-    missingInformation.push(
-      payload.latestAssessment
-        ? 'Initial assessment noted health or breathing symptoms not reiterated or confirmed resolved in the latest reassessment; clinician review is advised to confirm current status.'
-        : 'Initial assessment noted health or breathing symptoms without recent status confirmation; clinician review is advised before behavioural sleep changes.'
-    );
+  // Defense-in-depth child/user isolation for raw safety logs & recommendations (unclipped before prompt truncation).
+  const rawIsolatedLogs: Array<{
+    id?: string;
+    date?: string;
+    parentNotes?: string;
+    notableChanges?: string;
+    fallingAsleepBehavior?: string;
+    resettledWith?: string;
+  }> = [];
+  const rawLogMapById = new Map<string, NonNullable<NonNullable<AdaptiveReviewRequestPayload['rawSafetyFields']>['logTexts']>[number]>();
+  const rawLogMapByDate = new Map<string, NonNullable<NonNullable<AdaptiveReviewRequestPayload['rawSafetyFields']>['logTexts']>[number]>();
+  for (const rl of payload.rawSafetyFields?.logTexts || []) {
+    if (rl.id) rawLogMapById.set(rl.id, rl);
+    if (rl.date) rawLogMapByDate.set(rl.date, rl);
+  }
+  const isolatedPayloadLogs = (Array.isArray(payload.logs) ? payload.logs : []).filter(
+    (l) =>
+      l &&
+      (!profileId || !l.profileId || l.profileId === profileId) &&
+      (!authenticatedUid || !l.userId || l.userId === authenticatedUid)
+  );
+  for (const l of isolatedPayloadLogs) {
+    const rawMatch = (l.id && rawLogMapById.get(l.id)) || (l.date && rawLogMapByDate.get(l.date)) || undefined;
+    rawIsolatedLogs.push({
+      id: l.id,
+      date: isValidCalendarDate(l.date) ? l.date : undefined,
+      parentNotes: rawMatch?.parentNotes ?? (sanitizePromptTextNoTruncate(l.parentNotes) || undefined),
+      notableChanges: rawMatch?.notableChanges ?? (sanitizePromptTextNoTruncate(l.notableChanges) || undefined),
+      fallingAsleepBehavior: rawMatch?.fallingAsleepBehavior ?? (sanitizePromptTextNoTruncate(l.fallingAsleepBehavior) || undefined),
+      resettledWith: rawMatch?.resettledWith ?? (sanitizePromptTextNoTruncate(l.resettledWith) || undefined),
+    });
   }
 
-  const medicalPreScreen = screenInputForMedicalRedFlags([
-    ...currentTextsToScreen,
-    ...initialAssessmentTexts,
-  ]);
+  const rawIsolatedRecs = (Array.isArray(payload.recommendations) ? payload.recommendations : [])
+    .filter((r) => (!profileId || !r.profileId || r.profileId === profileId) && (!authenticatedUid || !r.userId || r.userId === authenticatedUid))
+    .map((r) => {
+      const rawMatch = r.id
+        ? payload.rawSafetyFields?.recommendationTexts?.find((rt) => rt.id === r.id)
+        : undefined;
+      return {
+        id: r.id,
+        title: rawMatch?.title ?? (sanitizePromptTextNoTruncate(r.title) || undefined),
+        description: rawMatch?.description ?? (sanitizePromptTextNoTruncate(r.description) || undefined),
+        reason: rawMatch?.reason ?? (sanitizePromptTextNoTruncate(r.reason) || undefined),
+        parentComment: rawMatch?.parentComment ?? (sanitizePromptTextNoTruncate(r.parentComment) || undefined),
+        parentFeedback: r.parentFeedback,
+        status: r.status,
+        aiAction: r.aiAction,
+        reviewDate: r.reviewDate,
+      };
+    });
+
+  const isolatedPlans = (Array.isArray(payload.previousPlans) ? payload.previousPlans : []).filter(
+    (pl) => pl && (!profileId || !pl.profileId || pl.profileId === profileId)
+  );
+
+  const initialObservedDate =
+    formatTimestampDate(payload.initialAssessment?.createdAt, normalizedProfile.timezone) || undefined;
+  const latestObservedDate =
+    formatTimestampDate(payload.latestAssessment?.createdAt, normalizedProfile.timezone) || undefined;
+
+  const rawParentConcernsForSafety =
+    payload.rawSafetyFields?.parentConcerns ||
+    sanitizePromptTextNoTruncate(payload.parentConcerns) ||
+    sanitizePromptTextNoTruncate(p.primaryChallenge);
+
+  const safetyTruncatedFields = [...(payload.rawSafetyFields?.truncatedFields || [])];
+  if (rawParentConcernsForSafety.length > 800 && !safetyTruncatedFields.includes('parentConcerns')) {
+    safetyTruncatedFields.push('parentConcerns');
+  }
+
+  const gateInput = buildAdaptiveReviewSafetyInput({
+    userId: authenticatedUid,
+    profile: {
+      id: profileId,
+      toddlerName,
+      primaryChallenge: sanitizePromptTextNoTruncate(p.primaryChallenge) || undefined,
+      sleepEnvironment: sanitizePromptTextNoTruncate(p.sleepEnvironment) || undefined,
+      nightWakingFrequency: sanitizePromptTextNoTruncate(p.nightWakingFrequency) || undefined,
+      typicalNightWakingDuration: sanitizePromptTextNoTruncate(p.typicalNightWakingDuration) || undefined,
+      fallingAsleepMethod: sanitizePromptTextNoTruncate(p.fallingAsleepMethod) || undefined,
+      nightResettleMethod: sanitizePromptTextNoTruncate(p.nightResettleMethod) || undefined,
+    },
+    parentConcerns: rawParentConcernsForSafety || undefined,
+    initialAssessment: payload.initialAssessment
+      ? {
+          id: payload.initialAssessment.id,
+          observedDate: initialObservedDate,
+          problem:
+            payload.rawSafetyFields?.initialAssessment?.problem ??
+            (sanitizePromptTextNoTruncate(payload.initialAssessment.problem) || undefined),
+          resettleMethod:
+            payload.rawSafetyFields?.initialAssessment?.resettleMethod ??
+            (sanitizePromptTextNoTruncate(payload.initialAssessment.resettleMethod) || undefined),
+          emotionalState:
+            payload.rawSafetyFields?.initialAssessment?.emotionalState ??
+            (sanitizePromptTextNoTruncate(payload.initialAssessment.emotionalState) || undefined),
+        }
+      : null,
+    latestAssessment: payload.latestAssessment
+      ? {
+          id: payload.latestAssessment.id,
+          observedDate: latestObservedDate,
+          problem:
+            payload.rawSafetyFields?.latestAssessment?.problem ??
+            (sanitizePromptTextNoTruncate(payload.latestAssessment.problem) || undefined),
+          resettleMethod:
+            payload.rawSafetyFields?.latestAssessment?.resettleMethod ??
+            (sanitizePromptTextNoTruncate(payload.latestAssessment.resettleMethod) || undefined),
+          emotionalState:
+            payload.rawSafetyFields?.latestAssessment?.emotionalState ??
+            (sanitizePromptTextNoTruncate(payload.latestAssessment.emotionalState) || undefined),
+        }
+      : null,
+    logs: rawIsolatedLogs,
+    recommendations: rawIsolatedRecs,
+    previousReviewSummary: payload.previousReviewSummary
+      ? {
+          id: payload.previousReviewSummary.id,
+          observedDate: payload.previousReviewSummary.observedDate,
+          coachMode: payload.previousReviewSummary.coachMode,
+          childContextSummary: payload.previousReviewSummary.childContextSummary,
+          nextReviewSuggested: payload.previousReviewSummary.nextReviewSuggested,
+          areasNeedingAttention: payload.previousReviewSummary.areasNeedingAttention,
+        }
+      : null,
+    previousPlans: isolatedPlans.map((pl) => ({
+      id: pl.id,
+      createdAtLabel: pl.createdAtLabel,
+      excerpt: pl.excerpt,
+    })),
+    historicalSafetyDigest: payload.historicalSafetyDigest,
+    safetyCoverage: payload.safetyCoverage,
+    truncatedFields: safetyTruncatedFields,
+  });
+
+  const referenceDate = getTodayDateString(resolvedTimezone);
+  const safetyGate = evaluateMedicalSafetyGate(gateInput, {
+    referenceDate,
+    timezone: resolvedTimezone,
+    evaluatedAtIso: new Date().toISOString(),
+  });
+
+  for (const note of safetyGate.missingInformation) {
+    if (!missingInformation.includes(note)) {
+      missingInformation.push(note);
+    }
+  }
 
   return {
     ok: true,
     context: {
       profile: normalizedProfile,
       resolvedAgeMonths,
-      initialAssessmentSummary: summarizeAssessment(payload.initialAssessment, 'Initial Assessment'),
-      latestAssessmentSummary: summarizeAssessment(payload.latestAssessment, 'Most Recent Assessment'),
+      initialAssessmentSummary: summarizeAssessment(
+        payload.initialAssessment,
+        'Initial Assessment',
+        normalizedProfile.timezone
+      ),
+      latestAssessmentSummary: summarizeAssessment(
+        payload.latestAssessment,
+        'Most Recent Assessment',
+        normalizedProfile.timezone
+      ),
       recentLogsDetailed,
       olderLogsSummary,
       dailyObservationsSummary,
@@ -841,7 +1131,8 @@ export function buildChildSleepContext(
       parentConcerns,
       missingInformation,
       patterns,
-      medicalPreScreen,
+      medicalPreScreen: safetyGate.legacyPreScreen,
+      safetyGate,
     },
   };
 }

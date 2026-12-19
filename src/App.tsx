@@ -12,7 +12,7 @@ import { AssessmentRecord, ChildProfileRecord } from './utils/sleepProfileAnalyt
 import {
   buildLivingContextForChild,
   fetchChildProfiles,
-  fetchSleepLogs,
+  fetchSleepLogsPage,
   fetchUserAssessments,
 } from './services/sleepProfileService';
 
@@ -24,7 +24,7 @@ export default function App() {
   const [validationError, setValidationError] = useState<string | null>(null);
   const { formData, setFormData, handleChange, currentStep, nextStep, prevStep, totalSteps } = useQuizForm();
   const { loading, loadingMessageIndex, result, error, planId, linkedProfileId, generateReport, clearError } = useReportGeneration();
-  const { user, loginWithGoogle } = useAuth();
+  const { user, signingIn, authError, clearAuthError, loginWithGoogle } = useAuth();
 
   const [profiles, setProfiles] = useState<ChildProfileRecord[]>([]);
   const [assessments, setAssessments] = useState<AssessmentRecord[]>([]);
@@ -132,11 +132,15 @@ export default function App() {
     let livingContext;
     if (user && selectedProfile?.id) {
       try {
-        const recentLogs = await fetchSleepLogs(user.uid, selectedProfile.id, 14);
+        const logPage = await fetchSleepLogsPage(user.uid, selectedProfile.id, { pageSize: 90 });
         const latestAssessment = assessments.find((a) => a.profileId === selectedProfile.id) || null;
-        livingContext = buildLivingContextForChild(selectedProfile, recentLogs, latestAssessment);
+        livingContext = buildLivingContextForChild(selectedProfile, logPage.logs, latestAssessment, {
+          hasMoreUnfetchedLogs: logPage.hasMore,
+        });
       } catch {
-        livingContext = buildLivingContextForChild(selectedProfile, [], null);
+        livingContext = buildLivingContextForChild(selectedProfile, [], null, {
+          hasMoreUnfetchedLogs: 'unknown',
+        });
       }
     }
 
@@ -177,10 +181,12 @@ export default function App() {
                 </Link>
               ) : (
                 <button
+                  type="button"
+                  disabled={signingIn}
                   onClick={loginWithGoogle}
-                  className="flex items-center gap-1.5 text-xs sm:text-sm font-medium text-navy-medium hover:text-navy-deep"
+                  className="flex items-center gap-1.5 text-xs sm:text-sm font-medium text-navy-medium hover:text-navy-deep disabled:opacity-60"
                 >
-                  <LogIn className="w-4 h-4" /> Login
+                  <LogIn className="w-4 h-4" /> {signingIn ? 'Signing in...' : 'Login'}
                 </button>
               )}
               <button
@@ -194,6 +200,16 @@ export default function App() {
               </button>
             </div>
           </div>
+          {authError && (
+            <div role="alert" className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pb-2">
+              <div className="px-3 py-2 rounded-lg bg-cream-base border border-amber-base/40 text-xs text-navy-deep flex items-center justify-between gap-2">
+                <span>{authError}</span>
+                <button type="button" onClick={clearAuthError} className="font-semibold underline shrink-0">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
         </header>
         <LandingPage onStart={handleStart} />
       </div>
@@ -218,10 +234,12 @@ export default function App() {
               </Link>
             ) : (
               <button
+                type="button"
+                disabled={signingIn}
                 onClick={loginWithGoogle}
-                className="flex items-center gap-1.5 text-xs sm:text-sm font-medium text-navy-medium hover:text-navy-deep"
+                className="flex items-center gap-1.5 text-xs sm:text-sm font-medium text-navy-medium hover:text-navy-deep disabled:opacity-60"
               >
-                <LogIn className="w-4 h-4" /> Login
+                <LogIn className="w-4 h-4" /> {signingIn ? 'Signing in...' : 'Login'}
               </button>
             )}
             <button
@@ -235,6 +253,16 @@ export default function App() {
             </button>
           </div>
         </div>
+        {authError && (
+          <div role="alert" className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pb-2">
+            <div className="px-3 py-2 rounded-lg bg-cream-base border border-amber-base/40 text-xs text-navy-deep flex items-center justify-between gap-2">
+              <span>{authError}</span>
+              <button type="button" onClick={clearAuthError} className="font-semibold underline shrink-0">
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">

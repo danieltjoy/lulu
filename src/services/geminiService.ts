@@ -145,6 +145,8 @@ export async function generateAdaptiveCheckIn(
     logs: SleepLogEntry[];
     parentFocus: string;
     latestReview?: {
+      id?: string;
+      observedDate?: string;
       coachMode?: string;
       childContextSummary?: string;
       improvements?: string[];
@@ -152,12 +154,29 @@ export async function generateAdaptiveCheckIn(
       nextReviewSuggested?: string;
     } | null;
     activeRecommendations?: Array<{
+      id?: string;
       title: string;
       description: string;
       status: string;
       parentFeedback?: string;
+      parentComment?: string;
       aiAction?: string;
+      reviewDate?: string;
     }>;
+    initialAssessmentSummary?: {
+      id?: string;
+      observedDate?: string;
+      problem?: string;
+      resettleMethod?: string;
+    } | null;
+    latestAssessmentSummary?: {
+      id?: string;
+      observedDate?: string;
+      problem?: string;
+      resettleMethod?: string;
+    } | null;
+    historicalSafetyDigest?: LivingProfileContextPayload['historicalSafetyDigest'];
+    safetyCoverage?: LivingProfileContextPayload['safetyCoverage'];
   },
   onChunk?: (text: string) => void,
   signal?: AbortSignal

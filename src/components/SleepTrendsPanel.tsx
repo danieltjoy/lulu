@@ -7,6 +7,7 @@ import {
   filterSleepLogsByRange,
   generateSleepInsights,
   getEffectiveNapMinutes,
+  getTodayDateString,
   SleepLogEntry,
   SleepRangeFilter,
 } from '../utils/sleepProfileAnalytics';
@@ -28,9 +29,10 @@ export default function SleepTrendsPanel({ profile, logs }: SleepTrendsPanelProp
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
 
+  const todayInProfileTz = getTodayDateString(profile.timezone);
   const filteredLogs = useMemo(
-    () => filterSleepLogsByRange(logs, rangeFilter, customStart, customEnd),
-    [logs, rangeFilter, customStart, customEnd]
+    () => filterSleepLogsByRange(logs, rangeFilter, customStart, customEnd, todayInProfileTz),
+    [logs, rangeFilter, customStart, customEnd, todayInProfileTz]
   );
 
   const trends = useMemo(

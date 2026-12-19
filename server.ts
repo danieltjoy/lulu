@@ -13,14 +13,17 @@ import {
 } from "./src/utils/geminiRetry.ts";
 import { getPronounDirective, validateSleepPlanPayload } from "./src/utils/sleepValidation.ts";
 import {
-  aggregateSleepTrends,
+  getTodayDateString,
   validateAdaptiveCheckInPayload,
 } from "./src/utils/sleepProfileAnalytics.ts";
-import { analyzeSleepPatterns } from "./src/services/sleepPatternAnalyzer.ts";
+import { computeAdaptiveCheckInMetrics } from "./src/services/sleepPatternAnalyzer.ts";
+import { containsUnsafeSleepAdvice } from "./src/utils/adaptiveSafety.ts";
 import {
-  containsUnsafeSleepAdvice,
-  screenInputForMedicalRedFlags,
-} from "./src/utils/adaptiveSafety.ts";
+  buildAdaptiveCheckInSafetyInput,
+  buildGenerateSleepPlanSafetyInput,
+  composeLevel2ValidatedMarkdown,
+  evaluateMedicalSafetyGate,
+} from "./src/utils/medicalSafetyGate.ts";
 import { generateAdaptiveSleepReview } from "./src/services/adaptiveSleepCoachService.ts";
 import { validateAdaptiveReviewPayload } from "./src/services/sleepContextService.ts";
 import {
@@ -127,7 +130,11 @@ async function requireFirebaseAuth(
 async function generateValidatedMarkdownSse(
   res: express.Response,
   prompt: string,
-  systemInstruction: string
+  systemInstruction: string,
+  safetyOptions?: {
+    level2NoticeMarkdown?: string;
+    activeConcernKeys?: string[];
+  }
 ) {
   if (!process.env.GEMINI_API_KEY) {
     return res.status(500).json({ error: "Gemini API key is not configured on the server." });
@@ -206,18 +213,40 @@ async function generateValidatedMarkdownSse(
           },
         });
 
-        const text = (response.text ?? "").trim();
-        if (!text) {
+        const rawText = (response.text ?? "").trim();
+        if (!rawText) {
           throw new Error(`Model ${currentModel} returned an empty response.`);
         }
 
-        const unsafeCode = containsUnsafeSleepAdvice(text);
+        // Step 4: Validate RAW Gemini output BEFORE prepending any deterministic notice.
+        const unsafeCode = containsUnsafeSleepAdvice(rawText, {
+          activeConcernKeys: safetyOptions?.activeConcernKeys,
+        });
         if (unsafeCode) {
           throw new Error(`Generated sleep guidance failed pediatric safety validation (${unsafeCode}).`);
         }
 
+        // Step 5: For Level 2, guarantee deterministic consultation notice appears EXACTLY ONCE.
+        let finalText = rawText;
+        if (safetyOptions?.level2NoticeMarkdown) {
+          const composed = composeLevel2ValidatedMarkdown(safetyOptions.level2NoticeMarkdown, rawText);
+          if (composed.noticeCount !== 1) {
+            throw new Error("Generated sleep guidance failed pediatric safety validation (notice_invariant).");
+          }
+          finalText = composed.text;
+        }
+
+        // Step 6: Final validation check on composed output before emitting a single byte.
+        const composedUnsafeCode = containsUnsafeSleepAdvice(finalText, {
+          activeConcernKeys: safetyOptions?.activeConcernKeys,
+        });
+        if (composedUnsafeCode) {
+          throw new Error(`Generated sleep guidance failed pediatric safety validation (${composedUnsafeCode}).`);
+        }
+
+        // Step 7: Single SSE emit preserving the exact existing SSE contract.
         if (!clientClosed && !res.writableEnded) {
-          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          res.write(`data: ${JSON.stringify({ text: finalText })}\n\n`);
           res.write("data: [DONE]\n\n");
           res.end();
         }
@@ -334,47 +363,41 @@ async function startServer() {
 
       const pronounDirective = getPronounDirective(inputs.gender);
 
-      const preScreen = screenInputForMedicalRedFlags([
-        inputs.problem,
-        inputs.resettleMethod,
-        inputs.emotionalState,
-        livingContext?.recentObservations,
-        livingContext?.sleepEnvironment,
-      ]);
+      const planTimezone = livingContext?.timezone || "UTC";
+      const planSafetyGate = evaluateMedicalSafetyGate(
+        buildGenerateSleepPlanSafetyInput({
+          inputs,
+          rawSafetyFields: validation.rawSafetyFields,
+          livingContext,
+        }),
+        {
+          referenceDate: getTodayDateString(planTimezone),
+          timezone: planTimezone,
+          evaluatedAtIso: new Date().toISOString(),
+        }
+      );
 
-      const previousConcernMatch = livingContext?.previousAssessmentSummary?.match(/concern\s+"([^"]+)"/i);
-      const previousSymptomText = previousConcernMatch
-        ? previousConcernMatch[1]
-        : livingContext?.previousAssessmentSummary;
-      const historicalPreScreen = previousSymptomText
-        ? screenInputForMedicalRedFlags([previousSymptomText])
-        : null;
-
-      if (preScreen.hasUrgentRedFlag) {
-        console.warn(`[sleep-plan-safety-event] urgent_medical=${preScreen.matchedSignals.join("; ")}`);
-        const urgentPlanMarkdown = `# Important Medical Safety Notice for ${inputs.toddlerName}\n\nBecause your notes mention potential urgent health or breathing symptoms (${preScreen.matchedSignals.join("; ")}), routine sleep-training plans have been paused automatically.\n\n## Recommended Immediate Step\n- **Please consult your pediatrician or seek urgent medical evaluation first** to ensure ${inputs.toddlerName}'s breathing, comfort, and overall health are safe.\n- Do not begin behavioural sleep training, schedule compression, or crying-based settling while these warning signs are present.\n- Resume sleep routine coaching only once a qualified clinician confirms it is safe to proceed.\n\n---\n*⚠️ Medical Disclaimer: Educational sleep guidance is never a substitute for medical assessment or emergency care.*`;
+      if (planSafetyGate.recommendedAction === "block_and_escalate") {
+        console.warn(`[sleep-plan-safety-event] level=1 flags=${planSafetyGate.unresolvedFlags.map((f) => f.signalKey).join(";")}`);
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.flushHeaders();
-        res.write(`data: ${JSON.stringify({ text: urgentPlanMarkdown })}\n\n`);
+        res.write(`data: ${JSON.stringify({ text: planSafetyGate.deterministicNoticeMarkdown })}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
         return;
       }
 
       const urgentPreScreenDirectiveParts: string[] = [];
-      if (preScreen.hasNonUrgentMedicalConcern) {
+      if (planSafetyGate.hasNonUrgentMedicalConcern) {
         urgentPreScreenDirectiveParts.push(
-          `\nPEDIATRIC CONSULTATION NOTICE: Parent notes include symptoms (${preScreen.matchedSignals.join("; ")}) that warrant consulting a pediatrician alongside gentle sleep routines.`
+          `\nPEDIATRIC CONSULTATION NOTICE: Unresolved non-urgent health concerns (${planSafetyGate.legacyPreScreen.matchedSignals.join("; ")}) are present. Avoid crying-based settling, full extinction, night weaning, or schedule compression. Do NOT emit a duplicate "## Pediatric Consultation Notice" section (it is prepended deterministically by the server).`
         );
       }
-      if (
-        historicalPreScreen &&
-        (historicalPreScreen.hasUrgentRedFlag || historicalPreScreen.hasNonUrgentMedicalConcern)
-      ) {
+      if (planSafetyGate.reportedResolvedFlags.length > 0) {
         urgentPreScreenDirectiveParts.push(
-          `\nHISTORICAL ASSESSMENT HEALTH NOTICE: A prior assessment summary referenced unconfirmed/unresolved health symptoms (${historicalPreScreen.matchedSignals.join("; ")}); prominently advise verifying with the child's pediatrician that these symptoms are resolved or cleared before introducing behavioural sleep-routine changes.`
+          `\nHISTORICAL NOTE (PARENT-REPORTED CLINICIAN CLEARANCE, UNVERIFIED): ${planSafetyGate.reportedResolvedFlags.map((f) => `${f.label} (${f.latestStatusUpdateDate || "date unavailable"})`).join("; ")}. Keep supportive and non-alarmist unless symptoms recur.`
         );
       }
       const urgentPreScreenDirective = urgentPreScreenDirectiveParts.join("");
@@ -653,7 +676,13 @@ PREMIUM_CONTENT_START
 
 No variation. No extra text on those lines.`;
 
-      await generateValidatedMarkdownSse(res, prompt, systemInstruction);
+      await generateValidatedMarkdownSse(res, prompt, systemInstruction, {
+        level2NoticeMarkdown:
+          planSafetyGate.recommendedAction === "proceed_with_consult_notice"
+            ? planSafetyGate.deterministicNoticeMarkdown
+            : undefined,
+        activeConcernKeys: planSafetyGate.unresolvedFlags.map((f) => f.signalKey),
+      });
     } catch (e: any) {
       console.error(e);
       if (!res.headersSent) {
@@ -687,34 +716,59 @@ No variation. No extra text on those lines.`;
         });
       }
 
-      const { profile, logs, parentFocus, latestReview, activeRecommendations } = validation.data;
-
-      // Deterministic medical red-flag pre-screen before generating a 4-day plan
-      const checkInPreScreen = screenInputForMedicalRedFlags([
-        profile.primaryChallenge,
+      const {
+        profile,
+        logs,
         parentFocus,
-        latestReview?.childContextSummary,
-        ...logs.flatMap((l) => [l.parentNotes, l.notableChanges, l.fallingAsleepBehavior, l.resettledWith]),
-      ]);
+        latestReview,
+        activeRecommendations,
+        initialAssessmentSummary,
+        latestAssessmentSummary,
+        historicalSafetyDigest,
+        safetyCoverage,
+        rawSafetyFields,
+      } = validation.data;
 
-      if (checkInPreScreen.hasUrgentRedFlag) {
-        const escalationMarkdown = `# Important Medical Safety Notice for ${profile.toddlerName}\n\nYour recent notes include symptoms that need prompt medical evaluation first (${checkInPreScreen.matchedSignals.join('; ')}).\n\n## Recommended Next Step\n- **Pause sleep coaching adjustments right now** and consult your pediatrician or urgent care team to check on ${profile.toddlerName}'s breathing, comfort, and overall health.\n- Resume routine sleep adjustments only once a qualified clinician confirms it is safe.\n\n---\n*⚠️ Medical Disclaimer: Educational sleep guidance cannot substitute for medical care. Always consult a qualified clinician when warning signs are present.*`;
+      // Shared deterministic medical safety gate (Level 1 blocks before Gemini)
+      const checkInTimezone = profile.timezone || "UTC";
+      const checkInSafetyGate = evaluateMedicalSafetyGate(
+        buildAdaptiveCheckInSafetyInput({
+          userId: req.authUid,
+          profile: {
+            ...profile,
+            primaryChallenge: rawSafetyFields?.primaryChallenge ?? profile.primaryChallenge,
+            sleepEnvironment: rawSafetyFields?.sleepEnvironment ?? profile.sleepEnvironment,
+          },
+          parentFocus: rawSafetyFields?.parentFocus ?? parentFocus,
+          logs: rawSafetyFields?.logTexts ?? logs,
+          latestReview: latestReview || null,
+          activeRecommendations: activeRecommendations || [],
+          initialAssessmentSummary: initialAssessmentSummary || null,
+          latestAssessmentSummary: latestAssessmentSummary || null,
+          historicalSafetyDigest,
+          safetyCoverage,
+          truncatedFields: rawSafetyFields?.truncatedFields,
+        }),
+        {
+          referenceDate: getTodayDateString(checkInTimezone),
+          timezone: checkInTimezone,
+          evaluatedAtIso: new Date().toISOString(),
+        }
+      );
+
+      if (checkInSafetyGate.recommendedAction === "block_and_escalate") {
+        console.warn(`[adaptive-checkin-safety-event] level=1 flags=${checkInSafetyGate.unresolvedFlags.map((f) => f.signalKey).join(";")}`);
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.flushHeaders();
-        res.write(`data: ${JSON.stringify({ text: escalationMarkdown })}\n\n`);
+        res.write(`data: ${JSON.stringify({ text: checkInSafetyGate.deterministicNoticeMarkdown })}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
         return;
       }
 
-      const trends = aggregateSleepTrends(logs, {
-        baselineWakeTime: profile.baselineWakeTime,
-        baselineBedtime: profile.baselineBedtime,
-        ageMonths: profile.ageMonths,
-      });
-      const patterns = analyzeSleepPatterns(logs, profile);
+      const { patterns, trends } = computeAdaptiveCheckInMetrics(logs, profile);
 
       const formatMins = (m: number | null) =>
         m === null ? "Unknown" : `${Math.floor(m / 60)}h ${m % 60}m (${m} mins)`;
@@ -723,7 +777,7 @@ No variation. No extra text on those lines.`;
         .slice(-14)
         .map(
           (l) =>
-            `- ${l.date}${l.isEstimated ? " (est.)" : ""}: Wake ${l.wakeTime || "?"} | Nap ${l.napSkipped ? "Skipped" : l.napStart && l.napEnd ? `${l.napStart}-${l.napEnd}` : l.napDurationMinutes ? `${l.napDurationMinutes}m` : "Not logged"} | Bed ${l.bedtime || "?"} | Night Wakings: ${typeof l.nightWakingsCount === "number" ? l.nightWakingsCount : "?"}${l.followedRoutine ? ` | Routine: ${l.followedRoutine}` : ""}${l.resettledWith ? ` | Resettled: ${l.resettledWith}` : ""}${l.notableChanges ? ` | Changes: ${l.notableChanges}` : ""}${l.parentNotes ? ` | Note: ${l.parentNotes}` : ""}`
+            `- ${l.date}${l.isEstimated ? " (est.)" : ""}: Wake ${l.wakeTime || "?"} | Nap ${l.napSkipped ? "Skipped" : l.napStart && l.napEnd ? `${l.napStart}-${l.napEnd}` : l.napDurationMinutes ? `${l.napDurationMinutes}m` : "Not logged"} | Bed ${l.bedtime || "?"} | Night Wakings: ${typeof l.nightWakingsCount === "number" ? l.nightWakingsCount : "?"}${l.followedRoutine ? ` | Routine: ${l.followedRoutine}` : ""}${l.fallingAsleepBehavior ? ` | Sleep onset: ${l.fallingAsleepBehavior}` : ""}${l.resettledWith ? ` | Resettled: ${l.resettledWith}` : ""}${l.notableChanges ? ` | Changes: ${l.notableChanges}` : ""}${l.parentNotes ? ` | Note: ${l.parentNotes}` : ""}`
         )
         .join("\n");
 
@@ -771,7 +825,7 @@ PEDIATRIC SAFETY & SCIENTIFIC INTEGRITY RULES (MANDATORY):
 - NO MEDICATION OR SUPPLEMENTS: Never recommend melatonin, antihistamines, sedatives, herbal drops, or supplements to induce sleep.
 - NEVER ADVISE FOOD OR FLUID RESTRICTION: Never recommend withholding food, milk, formula, or fluids as a sleep-training strategy.
 - NO GUARANTEES IN 4 DAYS: Never promise a guaranteed result or full sleep-through within 4 days.
-- MEDICAL RED FLAGS & ESCALATION: ${checkInPreScreen.hasNonUrgentMedicalConcern ? `Parent notes mention (${checkInPreScreen.matchedSignals.join("; ")}); prominently advise checking with a pediatrician before applying routine shifts.` : "Scan notes for warning signs; advise consulting a pediatrician if health symptoms appear."}
+- MEDICAL RED FLAGS & ESCALATION: ${checkInSafetyGate.hasNonUrgentMedicalConcern ? `Unresolved non-urgent health concerns (${checkInSafetyGate.legacyPreScreen.matchedSignals.join("; ")}) are present; avoid crying-based settling, full extinction, night weaning, or schedule compression. Do NOT emit a duplicate "## Pediatric Consultation Notice" section (the server prepends it deterministically).` : "Scan notes for warning signs; advise consulting a pediatrician if health symptoms appear."}
 - ${pronounDirective}
 - Maximum 750 words total.`;
 
@@ -787,8 +841,9 @@ PEDIATRIC SAFETY & SCIENTIFIC INTEGRITY RULES (MANDATORY):
 </family_data>${reviewContextBlock}${activeRecsBlock}
 
 <deterministic_trends>
-[PROVENANCE: DETERMINISTICALLY CALCULATED METRICS (computed server-side from client-submitted records)]
-- Days Logged: ${trends.logsAnalyzed} (${trends.dateRange?.start ?? "N/A"} to ${trends.dateRange?.end ?? "N/A"})
+[PROVENANCE: DETERMINISTICALLY CALCULATED METRICS (computed server-side over the inclusive last 14 calendar days)]
+- Calendar Window: Last 14 days (${patterns.last14Days.windowStart} to ${patterns.last14Days.windowEnd}, ${patterns.timezone})
+- Days Logged in Last 14 Days: ${trends.logsAnalyzed}${trends.dateRange ? ` (${trends.dateRange.start} to ${trends.dateRange.end})` : " (None)"}
 - Average Bedtime: ${trends.avgBedtime ?? "N/A"} (Shift vs Baseline: ${trends.bedtimeShiftMinutesFromBaseline !== null ? `${trends.bedtimeShiftMinutesFromBaseline > 0 ? "+" : ""}${trends.bedtimeShiftMinutesFromBaseline} min` : "N/A"}; Night-to-Night Spread: ${trends.bedtimeSpreadMinutes} min)
 - Average Wake Time: ${trends.avgWakeTime ?? "N/A"} (Shift vs Baseline: ${trends.wakeShiftMinutesFromBaseline !== null ? `${trends.wakeShiftMinutesFromBaseline > 0 ? "+" : ""}${trends.wakeShiftMinutesFromBaseline} min` : "N/A"})
 - Average Overnight Sleep: ${formatMins(trends.avgNightSleepMinutes)}
@@ -798,7 +853,7 @@ PEDIATRIC SAFETY & SCIENTIFIC INTEGRITY RULES (MANDATORY):
 </deterministic_trends>
 
 <recent_sleep_logs>
-[PROVENANCE: CLIENT-RETRIEVED UNVERIFIED FIRESTORE CONTEXT & PARENT-REPORTED OBSERVATIONS]
+[PROVENANCE: CLIENT-RETRIEVED UNVERIFIED FIRESTORE CONTEXT & PARENT-REPORTED OBSERVATIONS — up to 14 most recent submitted entries; may include entries older than the 14-day calendar window]
 ${logLines}
 </recent_sleep_logs>
 
@@ -810,7 +865,7 @@ ${checkInMissingFields.length > 0 ? checkInMissingFields.join("; ") : "Core chec
 **REPORT STRUCTURE — FOLLOW EXACTLY:**
 
 # ${profile.toddlerName}'s 4-Day Adaptive Adjustment Guide 🌙
-### Prepared for ${profile.toddlerName} (${profile.ageMonths} months) · Based on ${trends.logsAnalyzed} logged day(s) & latest progress context
+### Prepared for ${profile.toddlerName} (${profile.ageMonths} months) · Based on ${trends.logsAnalyzed} logged day(s) in the last 14 days & latest progress context
 
 ---
 
@@ -841,7 +896,13 @@ ${checkInMissingFields.length > 0 ? checkInMissingFields.join("; ") : "Core chec
 ---
 *⚠️ Medical Disclaimer: Based on pediatric sleep science principles for educational guidance only; not medical advice. Consult your pediatrician for health or breathing concerns.*`;
 
-      await generateValidatedMarkdownSse(res, prompt, systemInstruction);
+      await generateValidatedMarkdownSse(res, prompt, systemInstruction, {
+        level2NoticeMarkdown:
+          checkInSafetyGate.recommendedAction === "proceed_with_consult_notice"
+            ? checkInSafetyGate.deterministicNoticeMarkdown
+            : undefined,
+        activeConcernKeys: checkInSafetyGate.unresolvedFlags.map((f) => f.signalKey),
+      });
     } catch (e: any) {
       console.error(e);
       if (!res.headersSent) {

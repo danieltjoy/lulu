@@ -42,7 +42,7 @@ export default function ReportView({
   onRetry,
   onBackToForm,
 }: ReportViewProps) {
-  const { user, loginWithGoogle } = useAuth();
+  const { user, signingIn, authError, loginWithGoogle } = useAuth();
   const [isUnlocked, setIsUnlocked] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -61,12 +61,10 @@ export default function ReportView({
     setSavingProfile(true);
     try {
       const wasGuestBeforeSave = !auth.currentUser;
-      if (!auth.currentUser) {
-        await loginWithGoogle();
-      }
-      const activeUser = auth.currentUser;
+      const signedInUser = auth.currentUser || (await loginWithGoogle());
+      const activeUser = signedInUser ?? auth.currentUser;
       if (!activeUser) {
-        setProfileSaveError('Please sign in with Google to save your Living Sleep Profile.');
+        setProfileSaveError(authError || 'Please sign in with Google to save your Living Sleep Profile.');
         return;
       }
 
@@ -504,8 +502,10 @@ export default function ReportView({
                                     ? 'Log daily wake, nap, and bedtime patterns, explore sleep insights, and view assessment history in your dashboard.'
                                     : 'Save this baseline assessment, record daily sleep logs, and track trends without starting from scratch.'}
                                 </p>
-                                {profileSaveError && (
-                                  <p className="text-xs text-amber-base font-medium pt-1">{profileSaveError}</p>
+                                {(authError || profileSaveError) && (
+                                  <p role="alert" className="text-xs text-amber-base font-medium pt-1">
+                                    {authError || profileSaveError}
+                                  </p>
                                 )}
                               </div>
                               {effectiveLinkedId ? (
@@ -519,16 +519,16 @@ export default function ReportView({
                               ) : (
                                 <button
                                   type="button"
-                                  disabled={savingProfile}
+                                  disabled={savingProfile || signingIn}
                                   onClick={() => handleSaveLivingProfile(sleepScore)}
                                   className="shrink-0 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-navy-deep text-neutral-bg text-sm font-medium hover:bg-navy-medium transition-colors disabled:opacity-60 whitespace-nowrap"
                                 >
-                                  {savingProfile ? (
+                                  {savingProfile || signingIn ? (
                                     <Loader2 className="w-4 h-4 animate-spin" />
                                   ) : (
                                     <BookmarkPlus className="w-4 h-4" />
                                   )}
-                                  {user ? 'Save to Living Profile' : 'Sign In & Save Profile'}
+                                  {user ? 'Save to Living Profile' : signingIn ? 'Signing In...' : 'Sign In & Save Profile'}
                                 </button>
                               )}
                             </div>

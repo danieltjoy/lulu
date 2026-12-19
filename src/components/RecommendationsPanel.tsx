@@ -12,10 +12,12 @@ import {
   RecommendationRecord,
   RecommendationStatus,
 } from '../utils/adaptiveSafety';
+import { getTodayDateString } from '../utils/sleepProfileAnalytics';
 import { updateRecommendationTracking } from '../services/adaptiveReviewService';
 
 interface RecommendationsPanelProps {
   toddlerName: string;
+  timezone?: string;
   recommendations: RecommendationRecord[];
   onUpdated: (updated: RecommendationRecord) => void;
   onRequestReview?: () => void;
@@ -43,6 +45,7 @@ const FEEDBACK_OPTIONS: Array<{ value: ParentRecommendationFeedback; label: stri
 
 export default function RecommendationsPanel({
   toddlerName,
+  timezone,
   recommendations,
   onUpdated,
   onRequestReview,
@@ -67,7 +70,7 @@ export default function RecommendationsPanel({
     if (!rec.id) return;
     setSavingId(rec.id);
     setErrMsg(null);
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getTodayDateString(timezone);
     try {
       await updateRecommendationTracking(
         rec.id,
@@ -97,7 +100,7 @@ export default function RecommendationsPanel({
     setErrMsg(null);
     const selectedFeedback = draftFeedback[rec.id] || rec.parentFeedback || 'partly_working';
     const comment = draftComment[rec.id] ?? rec.parentComment ?? '';
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getTodayDateString(timezone);
     try {
       await updateRecommendationTracking(
         rec.id,

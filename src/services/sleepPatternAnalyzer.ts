@@ -1,8 +1,11 @@
 import {
   ChildProfileRecord,
   SleepLogEntry,
+  SleepTrendSummary,
+  aggregateSleepTrends,
   computeOvernightMinutes,
   deduplicateSleepLogsByDate,
+  filterSleepLogsByRange,
   formatClockMinutes,
   getEffectiveNapMinutes,
   getRecommendedSleepRangeHours,
@@ -323,15 +326,12 @@ export function analyzeSleepPatterns(
 ): SleepPatternAnalysisReport {
   const timezone = profile.timezone?.trim() || 'UTC';
   const validLogs = deduplicateSleepLogsByDate(logs);
-  const sortedDates = [...validLogs].map((l) => l.date).sort();
 
   const todayStr = getTodayDateString(timezone);
   const anchorDate =
     anchorDateOverride && isValidCalendarDate(anchorDateOverride)
       ? anchorDateOverride.trim()
-      : sortedDates.length > 0 && sortedDates[sortedDates.length - 1] > todayStr
-        ? sortedDates[sortedDates.length - 1]
-        : todayStr;
+      : todayStr;
 
   const last7Start = shiftDateString(anchorDate, -6);
   const prev7End = shiftDateString(last7Start, -1);
@@ -388,4 +388,36 @@ export function analyzeSleepPatterns(
     last30Days,
     comparison7dVsBaseline,
   };
+}
+
+/**
+ * Computes aligned Adaptive Check-In pattern metrics and aggregate trends over
+ * the exact same inclusive 14-day calendar window (`[anchorDate - 13 .. anchorDate]`).
+ * Entry-count logs remain separate for qualitative/safety context.
+ */
+export function computeAdaptiveCheckInMetrics(
+  logs: SleepLogEntry[],
+  profile: Pick<
+    ChildProfileRecord,
+    | 'ageMonths'
+    | 'timezone'
+    | 'baselineBedtime'
+    | 'baselineWakeTime'
+    | 'typicalNapDurationMinutes'
+    | 'approxTotalDailySleepHours'
+  >,
+  anchorDateOverride?: string
+): {
+  patterns: SleepPatternAnalysisReport;
+  trends: SleepTrendSummary;
+  window14Logs: SleepLogEntry[];
+} {
+  const patterns = analyzeSleepPatterns(logs, profile, anchorDateOverride);
+  const window14Logs = filterSleepLogsByRange(logs, '14d', undefined, undefined, patterns.anchorDate);
+  const trends = aggregateSleepTrends(window14Logs, {
+    baselineWakeTime: profile.baselineWakeTime,
+    baselineBedtime: profile.baselineBedtime,
+    ageMonths: profile.ageMonths,
+  });
+  return { patterns, trends, window14Logs };
 }

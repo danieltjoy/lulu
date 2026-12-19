@@ -1,16 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
+import { collection, getDocs, limit, orderBy, query } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Download, Loader2, Lock, LogIn, LogOut, ArrowLeft, ShieldAlert } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { Link } from 'react-router-dom';
 import { buildLeadsCsv } from '../utils/sleepValidation';
 import { handleFirestoreError, OperationType } from '../utils/firebaseError';
+import {
+  executeQueryWithIndexFallback,
+  isOrderedFirestoreQueriesEnabled,
+} from '../utils/firestoreQueryConfig';
 
 const ADMIN_EMAIL = 'daniel.tjoy@gmail.com';
 
 export default function AdminExport() {
-  const { user, loading: authLoading, loginWithGoogle, logout } = useAuth();
+  const { user, loading: authLoading, signingIn, authError, loginWithGoogle, logout } = useAuth();
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
 
@@ -29,7 +33,12 @@ export default function AdminExport() {
     setLoading(true);
     setMessage('');
     try {
-      const leadsSnap = await getDocs(query(collection(db, 'leads'), limit(500)));
+      const leadsCol = collection(db, 'leads');
+      const leadsSnap = await executeQueryWithIndexFallback(
+        () => getDocs(query(leadsCol, orderBy('createdAt', 'desc'), limit(500))),
+        () => getDocs(query(leadsCol, limit(500))),
+        isOrderedFirestoreQueriesEnabled()
+      );
       const leads: any[] = [];
       leadsSnap.forEach((docSnap) => {
         leads.push({ id: docSnap.id, ...docSnap.data() });
@@ -98,12 +107,19 @@ export default function AdminExport() {
               Sign in with the authorized administrator Google account to export collected parent leads.
             </p>
             <button
+              type="button"
+              disabled={signingIn}
               onClick={loginWithGoogle}
-              className="w-full flex items-center justify-center gap-2 bg-navy-deep hover:bg-navy-medium text-neutral-bg py-3 px-4 rounded-xl font-medium transition-colors"
+              className="w-full flex items-center justify-center gap-2 bg-navy-deep hover:bg-navy-medium text-neutral-bg py-3 px-4 rounded-xl font-medium transition-colors disabled:opacity-60"
             >
               <LogIn className="w-5 h-5" />
-              Sign In as Administrator
+              {signingIn ? 'Signing in...' : 'Sign In as Administrator'}
             </button>
+            {authError && (
+              <p role="alert" className="text-xs text-amber-base font-medium">
+                {authError}
+              </p>
+            )}
           </div>
         ) : !isAuthorizedAdmin ? (
           <div className="p-4 rounded-xl bg-cream-base border border-amber-base/40 space-y-2 text-sm text-navy-deep">

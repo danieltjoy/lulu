@@ -4,6 +4,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   updateDoc,
@@ -23,8 +24,19 @@ import {
   validateRecommendationUpdatePayload,
 } from '../utils/adaptiveSafety';
 import { isValidIdString } from '../utils/sleepValidation';
-import { SleepLogEntry } from '../utils/sleepProfileAnalytics';
+import { getTodayDateString, SleepLogEntry } from '../utils/sleepProfileAnalytics';
 import { addSleepLog, updateSleepLog } from './sleepProfileService';
+import {
+  executeQueryWithIndexFallback,
+  isOrderedFirestoreQueriesEnabled,
+} from '../utils/firestoreQueryConfig';
+import {
+  buildMergedDailyCheckInPayload,
+  DailyCheckInInput,
+  resolveCheckInTargetLog,
+} from '../utils/dailyCheckInMerge';
+
+export type { DailyCheckInInput };
 
 const clampStr = (val: unknown, max: number) => String(val ?? '').trim().slice(0, max);
 
@@ -45,17 +57,34 @@ function sanitizeFirestoreJsonValue(val: unknown): unknown {
 export async function fetchRecommendationHistory(
   userId: string,
   profileId: string,
-  maxItems = 50
+  maxItems = 50,
+  options?: { enableOrdered?: boolean }
 ): Promise<RecommendationRecord[]> {
   const path = 'recommendationHistory';
   try {
-    const q = query(
-      collection(db, path),
-      where('userId', '==', userId),
-      where('profileId', '==', profileId),
-      limit(maxItems)
+    const colRef = collection(db, path);
+    const snap = await executeQueryWithIndexFallback(
+      () =>
+        getDocs(
+          query(
+            colRef,
+            where('userId', '==', userId),
+            where('profileId', '==', profileId),
+            orderBy('updatedAt', 'desc'),
+            limit(maxItems)
+          )
+        ),
+      () =>
+        getDocs(
+          query(
+            colRef,
+            where('userId', '==', userId),
+            where('profileId', '==', profileId),
+            limit(maxItems)
+          )
+        ),
+      isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered })
     );
-    const snap = await getDocs(q);
     const list = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<RecommendationRecord, 'id'>),
@@ -75,17 +104,34 @@ export async function fetchRecommendationHistory(
 export async function fetchSleepReviews(
   userId: string,
   profileId: string,
-  maxItems = 20
+  maxItems = 20,
+  options?: { enableOrdered?: boolean }
 ): Promise<SleepReviewRecord[]> {
   const path = 'sleepReviews';
   try {
-    const q = query(
-      collection(db, path),
-      where('userId', '==', userId),
-      where('profileId', '==', profileId),
-      limit(maxItems)
+    const colRef = collection(db, path);
+    const snap = await executeQueryWithIndexFallback(
+      () =>
+        getDocs(
+          query(
+            colRef,
+            where('userId', '==', userId),
+            where('profileId', '==', profileId),
+            orderBy('createdAt', 'desc'),
+            limit(maxItems)
+          )
+        ),
+      () =>
+        getDocs(
+          query(
+            colRef,
+            where('userId', '==', userId),
+            where('profileId', '==', profileId),
+            limit(maxItems)
+          )
+        ),
+      isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered })
     );
-    const snap = await getDocs(q);
     const list = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<SleepReviewRecord, 'id'>),
@@ -110,6 +156,7 @@ export async function saveSleepReviewAndRecommendations(
   options?: {
     parentConcerns?: string;
     sourcePlanId?: string;
+    profileTimezone?: string;
     existingRecommendationIds?: string[];
     existingRecommendationStatuses?: Record<string, RecommendationStatus>;
   }
@@ -161,7 +208,7 @@ export async function saveSleepReviewAndRecommendations(
     batch.set(reviewRef, reviewDocPayload);
 
     const createdRecommendationIds: string[] = [];
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getTodayDateString(options?.profileTimezone);
 
     for (const rec of newRecommendationsToSave) {
       const cleanTitle = clampStr(rec.title, 120);
@@ -281,117 +328,58 @@ export async function updateRecommendationTracking(
   }
 }
 
-export interface DailyCheckInInput {
-  date: string;
-  bedtimeOutcome?: string;
-  resistedBedtime?: boolean;
-  nightWakingsCount?: number;
-  resettledWith?: string;
-  neededParentAssistance?: 'yes' | 'no' | 'unsure';
-  napSummary?: 'great' | 'short' | 'skipped' | 'varied' | '';
-  followedRoutine?: 'yes' | 'mostly' | 'no' | '';
-  notableChanges?: string;
-  parentFeeling?: 'calm' | 'hopeful' | 'tired' | 'stressed' | 'overwhelmed' | '';
-  parentNotes?: string;
-}
-
 /**
  * Merges a parent's short Daily Check-In into the child's daily sleep log for `date`.
- * Preserves any existing clock times logged for that date so daily check-ins never erase history.
+ * Preserves existing clock times and legacy auto-generated document IDs so daily check-ins
+ * never overwrite history or fail with duplicate-date collisions.
  */
 export async function upsertDailyCheckInLog(
   userId: string,
   profileId: string,
   input: DailyCheckInInput
 ): Promise<string> {
-  const existingRef = doc(db, 'childProfiles', profileId, 'sleepLogs', input.date);
-  let existing: Partial<SleepLogEntry> = {};
-  let exists = false;
+  const path = `childProfiles/${profileId}/sleepLogs`;
+  const dupCheckQuery = query(
+    collection(db, 'childProfiles', profileId, 'sleepLogs'),
+    where('userId', '==', userId),
+    where('date', '==', input.date),
+    limit(2)
+  );
 
+  let snap;
   try {
-    const snap = await getDoc(existingRef);
-    if (snap.exists()) {
-      existing = snap.data() as SleepLogEntry;
-      exists = true;
-    }
-  } catch {
-    // Proceed cleanly to query/add fallback
+    snap = await getDocs(dupCheckQuery);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    throw error;
   }
 
-  const noteParts: string[] = [];
-  if (input.bedtimeOutcome?.trim()) noteParts.push(`Bedtime: ${input.bedtimeOutcome.trim()}`);
-  if (input.napSummary && input.napSummary !== 'skipped') noteParts.push(`Naps: ${input.napSummary}`);
-  if (input.parentNotes?.trim()) noteParts.push(input.parentNotes.trim());
+  const candidates = snap.docs.map((d) => ({
+    id: d.id,
+    data: d.data() as Partial<SleepLogEntry>,
+  }));
 
-  const mergedNotes = [existing.parentNotes, ...noteParts]
-    .filter(Boolean)
-    .join(' | ')
-    .slice(0, 500);
-
-  const mergedPayload: Record<string, unknown> = {
+  const resolved = resolveCheckInTargetLog(candidates, {
+    userId,
+    profileId,
     date: input.date,
-    ...(existing.wakeTime ? { wakeTime: existing.wakeTime } : {}),
-    ...(existing.bedtime ? { bedtime: existing.bedtime } : {}),
-    ...(existing.fellAsleepTime ? { fellAsleepTime: existing.fellAsleepTime } : {}),
-    ...(existing.napStart ? { napStart: existing.napStart } : {}),
-    ...(existing.napEnd ? { napEnd: existing.napEnd } : {}),
-    ...(typeof existing.napDurationMinutes === 'number'
-      ? { napDurationMinutes: existing.napDurationMinutes }
-      : {}),
-    ...(typeof existing.napCount === 'number' ? { napCount: existing.napCount } : {}),
-    ...(typeof input.nightWakingsCount === 'number'
-      ? { nightWakingsCount: input.nightWakingsCount }
-      : typeof existing.nightWakingsCount === 'number'
-        ? { nightWakingsCount: existing.nightWakingsCount }
-        : {}),
-    ...(input.neededParentAssistance
-      ? { neededParentAssistance: input.neededParentAssistance }
-      : existing.neededParentAssistance
-        ? { neededParentAssistance: existing.neededParentAssistance }
-        : {}),
-    ...(input.resettledWith?.trim()
-      ? { resettledWith: clampStr(input.resettledWith, 300) }
-      : existing.resettledWith
-        ? { resettledWith: existing.resettledWith }
-        : {}),
-    ...(typeof input.resistedBedtime === 'boolean'
-      ? { resistedBedtime: input.resistedBedtime }
-      : typeof existing.resistedBedtime === 'boolean'
-        ? { resistedBedtime: existing.resistedBedtime }
-        : {}),
-    ...(input.napSummary === 'skipped'
-      ? { napSkipped: true }
-      : existing.napSkipped
-        ? { napSkipped: existing.napSkipped }
-        : { napSkipped: false }),
-    ...(input.followedRoutine
-      ? { followedRoutine: input.followedRoutine }
-      : existing.followedRoutine
-        ? { followedRoutine: existing.followedRoutine }
-        : {}),
-    ...(input.notableChanges?.trim()
-      ? { notableChanges: clampStr(input.notableChanges, 300) }
-      : existing.notableChanges
-        ? { notableChanges: existing.notableChanges }
-        : {}),
-    ...(input.parentFeeling
-      ? { parentFeeling: input.parentFeeling }
-      : existing.parentFeeling
-        ? { parentFeeling: existing.parentFeeling }
-        : {}),
-    ...(input.bedtimeOutcome?.trim()
-      ? { fallingAsleepBehavior: clampStr(input.bedtimeOutcome, 200) }
-      : existing.fallingAsleepBehavior
-        ? { fallingAsleepBehavior: existing.fallingAsleepBehavior }
-        : {}),
-    ...(mergedNotes ? { parentNotes: mergedNotes } : {}),
-    isEstimated: existing.isEstimated ?? true,
-  };
+  });
 
-  if (exists) {
-    await updateSleepLog(userId, profileId, input.date, mergedPayload);
-    return input.date;
+  if (resolved.status === 'error') {
+    throw new Error(resolved.error);
   }
 
-  return await addSleepLog(userId, profileId, mergedPayload);
+  if (resolved.status === 'update') {
+    const { payload, clearStaleNapZeroFields } = buildMergedDailyCheckInPayload(
+      resolved.existing,
+      input
+    );
+    return await updateSleepLog(userId, profileId, resolved.targetLogId, payload, {
+      clearStaleNapZeroFields,
+      existingEntry: resolved.existing,
+    });
+  }
+
+  const { payload } = buildMergedDailyCheckInPayload(null, input);
+  return await addSleepLog(userId, profileId, payload);
 }

@@ -1,13 +1,18 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
+  DocumentData,
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
+  QueryDocumentSnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -24,11 +29,25 @@ import {
   AssessmentRecord,
   calculateAgeMonthsFromDob,
   ChildProfileRecord,
+  formatTimestampDate,
   getBrowserTimezone,
   ProfileStatus,
   SleepLogEntry,
   validateSleepLogInput,
 } from '../utils/sleepProfileAnalytics';
+import {
+  computePaginatedFetchLimit,
+  executeQueryWithIndexFallback,
+  isOrderedFirestoreQueriesEnabled,
+  slicePaginatedItems,
+  sortChildProfilesForUser,
+  sortSleepLogsDescending,
+} from '../utils/firestoreQueryConfig';
+import {
+  buildSleepLogUpdatePlan,
+  SleepLogClearableField,
+} from '../utils/sleepLogUpdate';
+import { buildHistoricalSafetyDigest } from '../utils/medicalSafetyGate';
 
 const clampStr = (val: unknown, max: number) => String(val ?? '').trim().slice(0, max);
 
@@ -176,9 +195,10 @@ export async function createChildProfile(
   const path = 'childProfiles';
   try {
     const ref = doc(collection(db, path));
+    const resolvedTimezone = clampStr(input.timezone, 64) || getBrowserTimezone();
     let resolvedAge = Math.min(120, Math.max(1, Math.round(Number(input.ageMonths) || 24)));
     if (input.dateOfBirth) {
-      const calc = calculateAgeMonthsFromDob(input.dateOfBirth);
+      const calc = calculateAgeMonthsFromDob(input.dateOfBirth, undefined, resolvedTimezone);
       if (calc && calc.ageMonths >= 1) {
         resolvedAge = Math.min(120, Math.max(1, calc.ageMonths));
       }
@@ -191,7 +211,7 @@ export async function createChildProfile(
       gender: input.gender === 'boy' || input.gender === 'girl' || input.gender === 'neutral'
         ? input.gender
         : 'neutral',
-      timezone: clampStr(input.timezone, 64) || getBrowserTimezone(),
+      timezone: resolvedTimezone,
       status: input.status === 'archived' ? 'archived' : 'active',
       baselineWakeTime: clampStr(input.baselineWakeTime, 10),
       baselineBedtime: clampStr(input.baselineBedtime, 10),
@@ -209,30 +229,33 @@ export async function createChildProfile(
   }
 }
 
-export async function fetchChildProfiles(userId: string): Promise<ChildProfileRecord[]> {
+export async function fetchChildProfiles(
+  userId: string,
+  options?: { enableOrdered?: boolean }
+): Promise<ChildProfileRecord[]> {
   const path = 'childProfiles';
   try {
-    const q = query(collection(db, path), where('userId', '==', userId), limit(30));
-    const snap = await getDocs(q);
-    const profiles = snap.docs.map((d) => {
+    const colRef = collection(db, path);
+    // Intentionally unbounded per userId in both branches so >50 recently updated
+    // archived profiles cannot exclude older active or legacy status-less profiles.
+    // Trade-off: 1 read per profile owned by userId per load (reuses userId ASC, updatedAt DESC index).
+    const snap = await executeQueryWithIndexFallback(
+      () => getDocs(query(colRef, where('userId', '==', userId), orderBy('updatedAt', 'desc'))),
+      () => getDocs(query(colRef, where('userId', '==', userId))),
+      isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered })
+    );
+    const mapped = snap.docs.map((d) => {
       const data = d.data() as Omit<ChildProfileRecord, 'id'>;
-      const computedFromDob = data.dateOfBirth ? calculateAgeMonthsFromDob(data.dateOfBirth) : null;
+      const computedFromDob = data.dateOfBirth
+        ? calculateAgeMonthsFromDob(data.dateOfBirth, undefined, data.timezone)
+        : null;
       return {
         id: d.id,
         ...data,
-        status: (data.status === 'archived' ? 'archived' : 'active') as ProfileStatus,
         ageMonths: computedFromDob && computedFromDob.ageMonths >= 1 ? computedFromDob.ageMonths : data.ageMonths,
       };
     });
-    profiles.sort((a: any, b: any) => {
-      if ((a.status || 'active') !== (b.status || 'active')) {
-        return a.status === 'archived' ? 1 : -1;
-      }
-      const tA = a.updatedAt?.toDate ? a.updatedAt.toDate().getTime() : 0;
-      const tB = b.updatedAt?.toDate ? b.updatedAt.toDate().getTime() : 0;
-      return tB - tA;
-    });
-    return profiles;
+    return sortChildProfilesForUser(mapped, userId);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
     throw error;
@@ -251,7 +274,7 @@ export async function updateChildProfile(
     };
     if (updates.toddlerName !== undefined) payload.toddlerName = clampStr(updates.toddlerName, 100);
     if (updates.dateOfBirth) {
-      const calc = calculateAgeMonthsFromDob(updates.dateOfBirth);
+      const calc = calculateAgeMonthsFromDob(updates.dateOfBirth, undefined, updates.timezone);
       if (calc && calc.ageMonths >= 1) {
         payload.ageMonths = Math.min(120, Math.max(1, calc.ageMonths));
       }
@@ -320,30 +343,95 @@ export async function deleteChildProfileCascade(
   }
 }
 
-export async function fetchSleepLogs(
+export type SleepLogPageCursor = QueryDocumentSnapshot<DocumentData> | null;
+
+export interface FetchSleepLogsPageResult {
+  logs: SleepLogEntry[];
+  lastDoc: SleepLogPageCursor;
+  hasMore: boolean;
+}
+
+export async function fetchSleepLogsPage(
   userId: string,
   profileId: string,
-  maxLogs = 90
-): Promise<SleepLogEntry[]> {
+  options?: {
+    pageSize?: number;
+    cursor?: SleepLogPageCursor;
+    enableOrdered?: boolean;
+  }
+): Promise<FetchSleepLogsPageResult> {
   const path = `childProfiles/${profileId}/sleepLogs`;
+  const pageSize = Math.max(1, Math.min(500, Math.round(options?.pageSize ?? 90)));
+  const cursor = options?.cursor ?? null;
+  const useOrdered = isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered });
+
   try {
-    const q = query(
-      collection(db, 'childProfiles', profileId, 'sleepLogs'),
-      where('userId', '==', userId),
-      limit(maxLogs)
+    const colRef = collection(db, 'childProfiles', profileId, 'sleepLogs');
+
+    return await executeQueryWithIndexFallback(
+      async () => {
+        const fetchLimit = computePaginatedFetchLimit(pageSize, true);
+        const q = cursor
+          ? query(
+              colRef,
+              where('userId', '==', userId),
+              orderBy('date', 'desc'),
+              startAfter(cursor),
+              limit(fetchLimit)
+            )
+          : query(
+              colRef,
+              where('userId', '==', userId),
+              orderBy('date', 'desc'),
+              limit(fetchLimit)
+            );
+        const snap = await getDocs(q);
+        const { items, hasMore } = slicePaginatedItems(snap.docs, pageSize, true);
+        const mapped = items.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SleepLogEntry, 'id'>),
+        }));
+        return {
+          logs: sortSleepLogsDescending(mapped),
+          lastDoc: items.length > 0 ? items[items.length - 1] : null,
+          hasMore,
+        };
+      },
+      async () => {
+        // Legacy unordered queries cannot guarantee cursor continuity across pages
+        if (cursor) {
+          return { logs: [], lastDoc: null, hasMore: false };
+        }
+        const snap = await getDocs(query(colRef, where('userId', '==', userId), limit(pageSize)));
+        const mapped = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SleepLogEntry, 'id'>),
+        }));
+        return {
+          logs: sortSleepLogsDescending(mapped),
+          lastDoc: null,
+          hasMore: false,
+        };
+      },
+      useOrdered
     );
-    const snap = await getDocs(q);
-    const logs = snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<SleepLogEntry, 'id'>),
-    }));
-    // Newest date first for table display
-    logs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
-    return logs;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
     throw error;
   }
+}
+
+export async function fetchSleepLogs(
+  userId: string,
+  profileId: string,
+  maxLogs = 90,
+  options?: { enableOrdered?: boolean }
+): Promise<SleepLogEntry[]> {
+  const page = await fetchSleepLogsPage(userId, profileId, {
+    pageSize: maxLogs,
+    enableOrdered: options?.enableOrdered,
+  });
+  return page.logs;
 }
 
 function buildSleepLogFirestoreFields(log: SleepLogEntry): Record<string, unknown> {
@@ -427,60 +515,96 @@ export async function updateSleepLog(
   userId: string,
   profileId: string,
   logId: string,
-  rawInput: unknown
-): Promise<void> {
-  const check = validateSleepLogInput(rawInput);
-  if (!check.ok) {
-    const errMsg = 'error' in check ? check.error : 'Invalid sleep log entry.';
-    throw new Error(errMsg);
+  rawInput: unknown,
+  options?: {
+    clearStaleNapZeroFields?: boolean;
+    clearFields?: readonly SleepLogClearableField[];
+    existingEntry?: Partial<SleepLogEntry>;
   }
-  const log = check.data;
+): Promise<string> {
   const path = `childProfiles/${profileId}/sleepLogs/${logId}`;
+  const oldRef = doc(db, 'childProfiles', profileId, 'sleepLogs', logId);
+  let targetOp: OperationType = OperationType.UPDATE;
+
   try {
+    let existing = options?.existingEntry;
+    if (!existing) {
+      const oldSnap = await getDoc(oldRef);
+      if (!oldSnap.exists()) {
+        throw new Error('Sleep record was not found.');
+      }
+      existing = oldSnap.data() as Partial<SleepLogEntry>;
+    }
+
+    const planResult = buildSleepLogUpdatePlan({
+      userId,
+      profileId,
+      logId,
+      existing,
+      rawInput,
+      options,
+    });
+    if (!planResult.ok) {
+      throw new Error('error' in planResult ? planResult.error : 'Invalid sleep log entry.');
+    }
+    const { plan } = planResult;
+
     // Prevent moving an edited entry onto another date that already has a log
     const dupQuery = query(
       collection(db, 'childProfiles', profileId, 'sleepLogs'),
       where('userId', '==', userId),
-      where('date', '==', log.date),
+      where('date', '==', plan.validatedEntry.date),
       limit(2)
     );
     const dupSnap = await getDocs(dupQuery);
     const collision = dupSnap.docs.find((d) => d.id !== logId);
     if (collision) {
-      throw new Error(`Another sleep record for ${log.date} already exists. Edit that record directly instead.`);
+      throw new Error(
+        `Another sleep record for ${plan.validatedEntry.date} already exists. Edit that record directly instead.`
+      );
     }
 
-    const ref = doc(db, 'childProfiles', profileId, 'sleepLogs', logId);
-    const payload: Record<string, unknown> = {
-      date: log.date,
-      wakeTime: log.wakeTime || '',
-      bedtime: log.bedtime || '',
-      napSkipped: Boolean(log.napSkipped),
-      fellAsleepTime: log.fellAsleepTime || '',
-      napStart: log.napStart || '',
-      napEnd: log.napEnd || '',
-      resettledWith: clampStr(log.resettledWith, 300),
-      parentNotes: clampStr(log.parentNotes, 500),
-      fallingAsleepBehavior: clampStr(log.fallingAsleepBehavior, 200),
-      notableChanges: clampStr(log.notableChanges, 300),
+    if (plan.mode === 'migrate_date_key') {
+      targetOp = OperationType.WRITE;
+      const newRef = doc(db, 'childProfiles', profileId, 'sleepLogs', plan.targetLogId);
+      const batch = writeBatch(db);
+      batch.set(newRef, {
+        ...plan.migratedDocument,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.delete(oldRef);
+      await batch.commit();
+      return plan.targetLogId;
+    }
+
+    const updatePayload: Record<string, unknown> = {
+      ...plan.setFields,
       updatedAt: serverTimestamp(),
     };
-    if (typeof log.nightWakingsCount === 'number') payload.nightWakingsCount = log.nightWakingsCount;
-    if (typeof log.nightWakingDurationMinutes === 'number') payload.nightWakingDurationMinutes = log.nightWakingDurationMinutes;
-    if (log.neededParentAssistance) payload.neededParentAssistance = log.neededParentAssistance;
-    if (typeof log.napCount === 'number') payload.napCount = log.napCount;
-    if (typeof log.napDurationMinutes === 'number') payload.napDurationMinutes = log.napDurationMinutes;
-    if (typeof log.resistedBedtime === 'boolean') payload.resistedBedtime = log.resistedBedtime;
-    if (typeof log.wokeCrying === 'boolean') payload.wokeCrying = log.wokeCrying;
-    if (typeof log.requiredComfort === 'boolean') payload.requiredComfort = log.requiredComfort;
-    if (log.parentFeeling) payload.parentFeeling = log.parentFeeling;
-    if (log.followedRoutine) payload.followedRoutine = log.followedRoutine;
-    if (typeof log.isEstimated === 'boolean') payload.isEstimated = log.isEstimated;
+    for (const field of plan.fieldsToDelete) {
+      if (!(field in updatePayload)) {
+        updatePayload[field] = deleteField();
+      }
+    }
 
-    await updateDoc(ref, payload);
+    await updateDoc(oldRef, updatePayload);
+    return plan.targetLogId;
   } catch (error: any) {
-    if (error?.message?.includes('already exists')) throw error;
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    const msg = String(error?.message || '');
+    if (
+      msg.includes('already exists') ||
+      msg.includes('was not found') ||
+      msg.includes('Invalid ') ||
+      msg.includes('Sleep record ') ||
+      msg.includes('must be ') ||
+      msg.includes('Enter at least one') ||
+      msg.includes('Provide both nap') ||
+      msg.includes('Nap end time')
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, targetOp, path);
     throw error;
   }
 }
@@ -548,14 +672,51 @@ export async function saveAssessment(
   }
 }
 
-export async function fetchUserAssessments(userId: string): Promise<AssessmentRecord[]> {
+export async function fetchUserAssessments(
+  userId: string,
+  options?: { enableOrdered?: boolean }
+): Promise<AssessmentRecord[]> {
   const path = 'assessments';
   try {
-    const q = query(collection(db, path), where('userId', '==', userId), limit(50));
-    const snap = await getDocs(q);
+    const colRef = collection(db, path);
+    const snap = await executeQueryWithIndexFallback(
+      () => getDocs(query(colRef, where('userId', '==', userId), orderBy('createdAt', 'desc'), limit(50))),
+      () => getDocs(query(colRef, where('userId', '==', userId), limit(50))),
+      isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered })
+    );
     const list = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<AssessmentRecord, 'id'>),
+    }));
+    list.sort((a: any, b: any) => {
+      const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
+      const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
+      return tB - tA;
+    });
+    return list;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    throw error;
+  }
+}
+
+export async function fetchUserPlans(
+  userId: string,
+  maxPlans = 50,
+  options?: { enableOrdered?: boolean }
+): Promise<any[]> {
+  const path = 'plans';
+  try {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(maxPlans)));
+    const colRef = collection(db, path);
+    const snap = await executeQueryWithIndexFallback(
+      () => getDocs(query(colRef, where('userId', '==', userId), orderBy('createdAt', 'desc'), limit(safeLimit))),
+      () => getDocs(query(colRef, where('userId', '==', userId), limit(safeLimit))),
+      isOrderedFirestoreQueriesEnabled({ override: options?.enableOrdered })
+    );
+    const list = snap.docs.map((docSnap) => ({
+      id: docSnap.id,
+      ...docSnap.data(),
     }));
     list.sort((a: any, b: any) => {
       const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
@@ -625,7 +786,8 @@ export async function saveAdaptivePlan(
 export function buildLivingContextForChild(
   profile: ChildProfileRecord,
   recentLogs: SleepLogEntry[],
-  previousAssessment?: AssessmentRecord | null
+  previousAssessment?: AssessmentRecord | null,
+  options?: { hasMoreUnfetchedLogs?: boolean | 'unknown' }
 ): LivingProfileContextPayload {
   const logs14 = recentLogs.slice(0, 14);
   const trends = aggregateSleepTrends(logs14, {
@@ -640,7 +802,7 @@ export function buildLivingContextForChild(
 
   const observationSnippets = logs14
     .slice(0, 5)
-    .map((l) => [l.date, l.fallingAsleepBehavior, l.notableChanges, l.parentNotes].filter(Boolean).join(': '))
+    .map((l) => [l.date, l.fallingAsleepBehavior, l.resettledWith, l.notableChanges, l.parentNotes].filter(Boolean).join(': '))
     .filter((s) => s.includes(':'))
     .join(' | ');
 
@@ -655,14 +817,46 @@ export function buildLivingContextForChild(
   if (logs14.length === 0) missingParts.push('No daily sleep history logs available yet');
   if (trends.estimatedLogsCount > 0) missingParts.push(`${trends.estimatedLogsCount} recent log(s) marked as parent-estimated`);
 
+  const prevAssmDate = previousAssessment
+    ? formatTimestampDate(previousAssessment.createdAt, profile.timezone) || undefined
+    : undefined;
+
+  const { digest, coverage } = buildHistoricalSafetyDigest(recentLogs, {
+    hasMoreUnfetchedLogs: options?.hasMoreUnfetchedLogs ?? 'unknown',
+    extraEntries: previousAssessment
+      ? [
+          {
+            sourceType: previousAssessment.source === 'initial_assessment' ? 'initial_assessment' : 'latest_assessment',
+            sourceId: previousAssessment.id,
+            field: 'problem',
+            observedDate: prevAssmDate,
+            text: previousAssessment.problem,
+          },
+          {
+            sourceType: previousAssessment.source === 'initial_assessment' ? 'initial_assessment' : 'latest_assessment',
+            sourceId: previousAssessment.id,
+            field: 'resettleMethod',
+            observedDate: prevAssmDate,
+            text: previousAssessment.resettleMethod,
+          },
+        ]
+      : undefined,
+  });
+
   return {
     profileId: profile.id,
     timezone: profile.timezone || undefined,
     sleepEnvironment: profile.sleepEnvironment || undefined,
     fallingAsleepMethod: profile.fallingAsleepMethod || undefined,
+    nightWakingFrequency: profile.nightWakingFrequency || undefined,
+    typicalNightWakingDuration: profile.typicalNightWakingDuration || undefined,
+    nightResettleMethod: profile.nightResettleMethod || undefined,
+    primaryChallenge: profile.primaryChallenge || undefined,
     recentLogsSummary,
     recentObservations: observationSnippets || undefined,
     previousAssessmentSummary,
     missingOrUnknownNotes: missingParts.length > 0 ? missingParts.join('; ') : undefined,
+    ...(digest.length > 0 ? { historicalSafetyDigest: digest } : {}),
+    safetyCoverage: coverage,
   };
 }

@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { collection, query, where, getDocs, limit } from 'firebase/firestore';
-import { db, auth } from '../firebase';
+import { auth } from '../firebase';
 import { useAuth } from '../hooks/useAuth';
 import {
   Loader2,
@@ -39,16 +38,19 @@ import {
   createChildProfile,
   deleteChildProfileCascade,
   fetchChildProfiles,
-  fetchSleepLogs,
+  fetchSleepLogsPage,
   fetchUserAssessments,
+  fetchUserPlans,
   removeSleepLog,
   saveAdaptivePlan,
+  SleepLogPageCursor,
   updateChildProfile,
   updateSleepLog,
   updateUserTimezone,
   upsertUserAccount,
   UserAccountRecord,
 } from '../services/sleepProfileService';
+import { mergePaginatedSleepLogs } from '../utils/firestoreQueryConfig';
 import {
   fetchRecommendationHistory,
   fetchSleepReviews,
@@ -57,15 +59,21 @@ import {
   AssessmentRecord,
   calculateAgeMonthsFromDob,
   ChildProfileRecord,
+  formatTimestampDate,
   getBrowserTimezone,
   getTodayDateString,
   SleepLogEntry,
+  validateSleepLogInput,
 } from '../utils/sleepProfileAnalytics';
 import {
   containsUnsafeSleepAdvice,
   RecommendationRecord,
   SleepReviewRecord,
 } from '../utils/adaptiveSafety';
+import {
+  buildHistoricalSafetyDigest,
+  isLevel1EscalationNotice,
+} from '../utils/medicalSafetyGate';
 import { generateAdaptiveCheckIn } from '../services/geminiService';
 import SleepTrendsPanel from './SleepTrendsPanel';
 import DailyCheckInCard from './DailyCheckInCard';
@@ -172,6 +180,9 @@ export default function Dashboard() {
 
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logsCursor, setLogsCursor] = useState<SleepLogPageCursor>(null);
+  const [hasMoreLogs, setHasMoreLogs] = useState(false);
+  const [loadingOlderLogs, setLoadingOlderLogs] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Add Child Profile form state
@@ -275,24 +286,14 @@ export default function Dashboard() {
       setLoadingInitial(true);
       setError(null);
       try {
-        const [userAcc, fetchedProfiles, plansSnap, fetchedAssessments] = await Promise.all([
+        const [userAcc, fetchedProfiles, fetchedPlans, fetchedAssessments] = await Promise.all([
           upsertUserAccount(user).catch(() => null),
           fetchChildProfiles(user.uid),
-          getDocs(query(collection(db, 'plans'), where('userId', '==', user.uid), limit(50))),
+          fetchUserPlans(user.uid, 50),
           fetchUserAssessments(user.uid).catch(() => []),
         ]);
 
         if (cancelled) return;
-
-        const fetchedPlans = plansSnap.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data(),
-        }));
-        fetchedPlans.sort((a: any, b: any) => {
-          const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
-          const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
-          return tB - tA;
-        });
 
         setAccount(userAcc);
         if (userAcc?.timezone) setTzInput(userAcc.timezone);
@@ -413,28 +414,39 @@ export default function Dashboard() {
     adaptiveAbortRef.current = null;
     adaptiveInFlightRef.current = false;
     setGeneratingAdaptive(false);
+    setAdaptiveResult(null);
+    setAdaptivePlanId(null);
+    setAdaptiveError(null);
+    setParentFocus('');
 
     if (!user || !activeProfileId) {
       setLogs([]);
+      setLogsCursor(null);
+      setHasMoreLogs(false);
       setRecommendations([]);
       setReviews([]);
       return;
     }
     let cancelled = false;
     setLoadingLogs(true);
-    setAdaptiveResult(null);
-    setAdaptivePlanId(null);
-    setAdaptiveError(null);
+    setLogsCursor(null);
+    setHasMoreLogs(false);
     setLogStatus(null);
 
     Promise.all([
-      fetchSleepLogs(user.uid, activeProfileId, 90).catch(() => []),
+      fetchSleepLogsPage(user.uid, activeProfileId, { pageSize: 90 }).catch(() => ({
+        logs: [] as SleepLogEntry[],
+        lastDoc: null,
+        hasMore: false,
+      })),
       fetchRecommendationHistory(user.uid, activeProfileId, 50).catch(() => []),
       fetchSleepReviews(user.uid, activeProfileId, 20).catch(() => []),
     ])
-      .then(([fetchedLogs, fetchedRecs, fetchedReviews]) => {
+      .then(([logPage, fetchedRecs, fetchedReviews]) => {
         if (cancelled) return;
-        setLogs(fetchedLogs);
+        setLogs(logPage.logs);
+        setLogsCursor(logPage.lastDoc);
+        setHasMoreLogs(logPage.hasMore);
         setRecommendations(fetchedRecs);
         setReviews(fetchedReviews);
       })
@@ -447,10 +459,48 @@ export default function Dashboard() {
     };
   }, [user, activeProfileId]);
 
-  const refreshActiveLogs = async () => {
+  const refreshActiveLogs = async (options?: { removedLogId?: string; upsertedEntry?: SleepLogEntry }) => {
     if (!user || !activeProfileId) return;
-    const fetched = await fetchSleepLogs(user.uid, activeProfileId, 90);
-    setLogs(fetched);
+    const page = await fetchSleepLogsPage(user.uid, activeProfileId, { pageSize: 90 });
+    setLogs((prev) => {
+      let base = options?.removedLogId
+        ? prev.filter((item) => item.id !== options.removedLogId)
+        : prev;
+      if (options?.upsertedEntry) {
+        base = mergePaginatedSleepLogs(base, [options.upsertedEntry], {
+          userId: user.uid,
+          profileId: activeProfileId,
+        });
+      }
+      return mergePaginatedSleepLogs(base, page.logs, {
+        userId: user.uid,
+        profileId: activeProfileId,
+      });
+    });
+    if (!logsCursor) {
+      setLogsCursor(page.lastDoc);
+      setHasMoreLogs(page.hasMore);
+    }
+  };
+
+  const handleLoadOlderLogs = async () => {
+    if (!user || !activeProfileId || !logsCursor || loadingOlderLogs) return;
+    setLoadingOlderLogs(true);
+    try {
+      const olderPage = await fetchSleepLogsPage(user.uid, activeProfileId, {
+        pageSize: 90,
+        cursor: logsCursor,
+      });
+      setLogs((prev) =>
+        mergePaginatedSleepLogs(prev, olderPage.logs, { userId: user.uid, profileId: activeProfileId })
+      );
+      setLogsCursor(olderPage.lastDoc);
+      setHasMoreLogs(olderPage.hasMore);
+    } catch {
+      setLogStatus({ type: 'err', msg: 'Unable to load older sleep records right now.' });
+    } finally {
+      setLoadingOlderLogs(false);
+    }
   };
 
   const handleRecommendationUpdated = (updated: RecommendationRecord) => {
@@ -464,7 +514,7 @@ export default function Dashboard() {
     createdRecs: RecommendationRecord[]
   ) => {
     setReviews((prev) => [savedReview, ...prev]);
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = getTodayDateString(activeProfile?.timezone || account?.timezone);
     const reviewUpdatesMap = new Map(
       savedReview.previousRecommendationsReview
         .filter((p) => Boolean(p.recommendationId))
@@ -488,13 +538,27 @@ export default function Dashboard() {
   };
 
   const dobCalcNew = useMemo(
-    () => (newProfile.dateOfBirth ? calculateAgeMonthsFromDob(newProfile.dateOfBirth) : null),
-    [newProfile.dateOfBirth]
+    () =>
+      newProfile.dateOfBirth
+        ? calculateAgeMonthsFromDob(
+            newProfile.dateOfBirth,
+            undefined,
+            newProfile.timezone || account?.timezone
+          )
+        : null,
+    [newProfile.dateOfBirth, newProfile.timezone, account?.timezone]
   );
 
   const dobCalcEdit = useMemo(
-    () => (editForm.dateOfBirth ? calculateAgeMonthsFromDob(editForm.dateOfBirth) : null),
-    [editForm.dateOfBirth]
+    () =>
+      editForm.dateOfBirth
+        ? calculateAgeMonthsFromDob(
+            editForm.dateOfBirth,
+            undefined,
+            editForm.timezone || activeProfile?.timezone
+          )
+        : null,
+    [editForm.dateOfBirth, editForm.timezone, activeProfile?.timezone]
   );
 
   const handleCreateProfile = async (e: React.FormEvent) => {
@@ -646,17 +710,11 @@ export default function Dashboard() {
     try {
       const removedId = deleteModalProfile.id;
       await deleteChildProfileCascade(user.uid, removedId, deleteLinkedPlansFlag);
-      const [refreshedProfiles, refreshedAssessments, plansSnap] = await Promise.all([
+      const [refreshedProfiles, refreshedAssessments, refreshedPlans] = await Promise.all([
         fetchChildProfiles(user.uid),
         fetchUserAssessments(user.uid).catch(() => []),
-        getDocs(query(collection(db, 'plans'), where('userId', '==', user.uid), limit(50))),
+        fetchUserPlans(user.uid, 50),
       ]);
-      const refreshedPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      refreshedPlans.sort((a: any, b: any) => {
-        const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
-        const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
-        return tB - tA;
-      });
       setProfiles(refreshedProfiles);
       setAssessments(refreshedAssessments);
       setPlans(refreshedPlans);
@@ -713,22 +771,24 @@ export default function Dashboard() {
     setLogStatus(null);
     setSavingLog(true);
 
+    const emptyPlaceholder = editingLogId ? null : undefined;
     const payload = {
       date: logForm.date,
       bedtime: logForm.bedtime,
       fellAsleepTime: logForm.fellAsleepTime,
       wakeTime: logForm.wakeTime,
-      nightWakingsCount: logForm.nightWakingsCount === '' ? undefined : Number(logForm.nightWakingsCount),
+      nightWakingsCount:
+        logForm.nightWakingsCount === '' ? emptyPlaceholder : Number(logForm.nightWakingsCount),
       nightWakingDurationMinutes:
         logForm.nightWakingDurationMinutes === ''
-          ? undefined
+          ? emptyPlaceholder
           : Number(logForm.nightWakingDurationMinutes),
-      neededParentAssistance: logForm.neededParentAssistance || undefined,
-      napCount: logForm.napCount === '' ? undefined : Number(logForm.napCount),
+      neededParentAssistance: logForm.neededParentAssistance || emptyPlaceholder,
+      napCount: logForm.napCount === '' ? emptyPlaceholder : Number(logForm.napCount),
       napStart: logForm.napStart,
       napEnd: logForm.napEnd,
       napDurationMinutes:
-        logForm.napDurationMinutes === '' ? undefined : Number(logForm.napDurationMinutes),
+        logForm.napDurationMinutes === '' ? emptyPlaceholder : Number(logForm.napDurationMinutes),
       napSkipped: logForm.napSkipped,
       fallingAsleepBehavior: logForm.fallingAsleepBehavior,
       resistedBedtime: logForm.resistedBedtime,
@@ -737,25 +797,44 @@ export default function Dashboard() {
       notableChanges: logForm.notableChanges,
       resettledWith: logForm.resettledWith,
       parentNotes: logForm.parentNotes,
-      parentFeeling: logForm.parentFeeling || undefined,
-      followedRoutine: logForm.followedRoutine || undefined,
+      parentFeeling: logForm.parentFeeling || emptyPlaceholder,
+      followedRoutine: logForm.followedRoutine || emptyPlaceholder,
       isEstimated: logForm.isEstimated,
     };
 
     try {
-      if (editingLogId) {
-        await updateSleepLog(user.uid, activeProfileId, editingLogId, payload);
+      const wasEditingId = editingLogId;
+      let savedId: string;
+      if (wasEditingId) {
+        savedId = await updateSleepLog(user.uid, activeProfileId, wasEditingId, payload);
       } else {
-        await addSleepLog(user.uid, activeProfileId, payload);
+        savedId = await addSleepLog(user.uid, activeProfileId, payload);
       }
 
-      const refreshedLogs = await fetchSleepLogs(user.uid, activeProfileId, 90);
-      setLogs(refreshedLogs);
+      const existingEdited = wasEditingId
+        ? logs.find((item) => item.id === wasEditingId)
+        : undefined;
+      const optimisticValidated = validateSleepLogInput(payload);
+      const upsertedEntry: SleepLogEntry | undefined = optimisticValidated.ok
+        ? {
+            ...(existingEdited?.createdAt ? { createdAt: existingEdited.createdAt } : {}),
+            id: savedId,
+            userId: user.uid,
+            profileId: activeProfileId,
+            ...optimisticValidated.data,
+            updatedAt: new Date(),
+          }
+        : undefined;
+
+      await refreshActiveLogs({
+        removedLogId: wasEditingId && savedId !== wasEditingId ? wasEditingId : undefined,
+        upsertedEntry,
+      });
       setEditingLogId(null);
       setLogForm(createEmptyLogForm(activeProfile?.timezone || account?.timezone));
       setLogStatus({
         type: 'ok',
-        msg: editingLogId ? 'Sleep record updated.' : 'Daily sleep record saved.',
+        msg: wasEditingId ? 'Sleep record updated.' : 'Daily sleep record saved.',
       });
     } catch (err: any) {
       const msg = err?.message || 'Unable to save sleep log.';
@@ -824,6 +903,10 @@ export default function Dashboard() {
 
       const latestReview = activeChildReviews[0]
         ? {
+            ...(activeChildReviews[0].id ? { id: activeChildReviews[0].id } : {}),
+            ...(formatTimestampDate(activeChildReviews[0].createdAt, targetProfile.timezone)
+              ? { observedDate: formatTimestampDate(activeChildReviews[0].createdAt, targetProfile.timezone)! }
+              : {}),
             coachMode: activeChildReviews[0].coachMode,
             childContextSummary: activeChildReviews[0].childContextSummary,
             improvements: activeChildReviews[0].progressSummary?.improvements?.slice(0, 4),
@@ -837,12 +920,46 @@ export default function Dashboard() {
         .filter((r) => r.status !== 'completed' && r.status !== 'superseded')
         .slice(0, 5)
         .map((r) => ({
+          ...(r.id ? { id: r.id } : {}),
           title: r.title,
           description: r.description,
           status: r.status,
           ...(r.parentFeedback ? { parentFeedback: r.parentFeedback } : {}),
+          ...(r.parentComment ? { parentComment: r.parentComment } : {}),
           ...(r.aiAction ? { aiAction: r.aiAction } : {}),
+          ...(r.reviewDate ? { reviewDate: r.reviewDate } : {}),
         }));
+
+      const initialAssm =
+        activeChildAssessments.find((a) => a.source === 'initial_assessment') ||
+        activeChildAssessments[activeChildAssessments.length - 1] ||
+        null;
+      const latestAssm = activeChildAssessments[0] || null;
+      const initialAssmSummary = initialAssm
+        ? {
+            ...(initialAssm.id ? { id: initialAssm.id } : {}),
+            ...(formatTimestampDate(initialAssm.createdAt, targetProfile.timezone)
+              ? { observedDate: formatTimestampDate(initialAssm.createdAt, targetProfile.timezone)! }
+              : {}),
+            ...(initialAssm.problem ? { problem: initialAssm.problem } : {}),
+            ...(initialAssm.resettleMethod ? { resettleMethod: initialAssm.resettleMethod } : {}),
+          }
+        : null;
+      const latestAssmSummary = latestAssm
+        ? {
+            ...(latestAssm.id ? { id: latestAssm.id } : {}),
+            ...(formatTimestampDate(latestAssm.createdAt, targetProfile.timezone)
+              ? { observedDate: formatTimestampDate(latestAssm.createdAt, targetProfile.timezone)! }
+              : {}),
+            ...(latestAssm.problem ? { problem: latestAssm.problem } : {}),
+            ...(latestAssm.resettleMethod ? { resettleMethod: latestAssm.resettleMethod } : {}),
+          }
+        : null;
+
+      const { digest: historicalSafetyDigest, coverage: safetyCoverage } =
+        buildHistoricalSafetyDigest(logs, {
+          hasMoreUnfetchedLogs: hasMoreLogs,
+        });
 
       const finalText = await generateAdaptiveCheckIn(
         idToken,
@@ -861,6 +978,10 @@ export default function Dashboard() {
             'Optimising daytime naps and reducing night wakings',
           ...(latestReview ? { latestReview } : {}),
           ...(openRecs.length > 0 ? { activeRecommendations: openRecs } : {}),
+          ...(initialAssmSummary ? { initialAssessmentSummary: initialAssmSummary } : {}),
+          ...(latestAssmSummary ? { latestAssessmentSummary: latestAssmSummary } : {}),
+          ...(historicalSafetyDigest.length > 0 ? { historicalSafetyDigest } : {}),
+          safetyCoverage,
         },
         (chunk) => {
           if (controller.signal.aborted) return;
@@ -876,6 +997,12 @@ export default function Dashboard() {
 
       if (controller.signal.aborted) return;
       setAdaptiveResult(finalText);
+
+      // F-06-08: Never persist Level 1 medical safety notices or unsafe advice as a sleep plan.
+      if (isLevel1EscalationNotice(finalText) || containsUnsafeSleepAdvice(finalText)) {
+        setAdaptivePlanId(null);
+        return;
+      }
 
       const profilePlanVersions = plans.filter((p) => p.profileId === targetProfileId).length;
       try {
@@ -1451,7 +1578,11 @@ export default function Dashboard() {
                             value={editForm.dateOfBirth}
                             onChange={(e) => {
                               const dob = e.target.value;
-                              const calc = calculateAgeMonthsFromDob(dob);
+                              const calc = calculateAgeMonthsFromDob(
+                                dob,
+                                undefined,
+                                editForm.timezone || activeProfile?.timezone
+                              );
                               setEditForm((p) => ({
                                 ...p,
                                 dateOfBirth: dob,
@@ -1902,6 +2033,7 @@ export default function Dashboard() {
                       userId={user!.uid}
                       profile={activeProfile}
                       logs={logs}
+                      hasMoreLogs={hasMoreLogs}
                       assessments={activeChildAssessments}
                       plans={activeChildPlans}
                       recommendations={activeChildRecommendations}
@@ -1959,6 +2091,16 @@ export default function Dashboard() {
                               This generated adjustment did not pass our pediatric safety check and has been withheld. Please consult your pediatrician if health or feeding concerns are present, or try regenerating.
                             </p>
                           </div>
+                        ) : isLevel1EscalationNotice(adaptiveResult) ? (
+                          <div className="p-5 rounded-xl border border-amber-base bg-cream-base text-navy-deep space-y-3">
+                            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-amber-base">
+                              <AlertCircle className="w-4 h-4 shrink-0" />
+                              Pediatric Safety Notice — Not Saved as a Sleep Plan
+                            </div>
+                            <div className="markdown-body text-sm">
+                              <ReactMarkdown remarkPlugins={[remarkGfm]}>{adaptiveResult}</ReactMarkdown>
+                            </div>
+                          </div>
                         ) : (
                           <div className="pt-4 border-t border-sage-tint space-y-4">
                             <div className="markdown-body text-sm">
@@ -1991,6 +2133,7 @@ export default function Dashboard() {
                   <RecommendationsPanel
                     key={activeProfile.id}
                     toddlerName={activeProfile.toddlerName}
+                    timezone={activeProfile.timezone}
                     recommendations={activeChildRecommendations}
                     onUpdated={handleRecommendationUpdated}
                     onRequestReview={() => setChildSubView('review')}
@@ -2143,7 +2286,11 @@ export default function Dashboard() {
                       value={newProfile.dateOfBirth}
                       onChange={(e) => {
                         const dob = e.target.value;
-                        const calc = calculateAgeMonthsFromDob(dob);
+                        const calc = calculateAgeMonthsFromDob(
+                          dob,
+                          undefined,
+                          newProfile.timezone || account?.timezone
+                        );
                         setNewProfile((p) => ({
                           ...p,
                           dateOfBirth: dob,
@@ -2501,6 +2648,19 @@ export default function Dashboard() {
                             )}
                           </div>
                         ))}
+                        {hasMoreLogs && (
+                          <div className="p-4 flex justify-center bg-neutral-bg/30">
+                            <button
+                              type="button"
+                              onClick={handleLoadOlderLogs}
+                              disabled={loadingOlderLogs}
+                              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-sage-tint bg-neutral-card text-navy-deep hover:bg-sage-tint disabled:opacity-60 transition-colors"
+                            >
+                              {loadingOlderLogs && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              {loadingOlderLogs ? 'Loading older records...' : 'Load Older Sleep Records'}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2636,7 +2796,13 @@ export default function Dashboard() {
                               setLogForm((p) => ({
                                 ...p,
                                 napSkipped: e.target.checked,
-                                ...(e.target.checked ? { napStart: '', napEnd: '', napDurationMinutes: '0', napCount: '0' } : {}),
+                                ...(e.target.checked
+                                  ? { napStart: '', napEnd: '', napDurationMinutes: '0', napCount: '0' }
+                                  : {
+                                      napDurationMinutes:
+                                        p.napDurationMinutes === '0' ? '' : p.napDurationMinutes,
+                                      napCount: p.napCount === '0' ? '' : p.napCount,
+                                    }),
                               }))
                             }
                             className="rounded border-sage-light text-sage-base"

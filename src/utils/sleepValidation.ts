@@ -16,21 +16,58 @@ export interface SleepPlanInputs {
   parentStyle: string;
 }
 
+export interface LivingHistoricalDigestItem {
+  sourceType:
+    | 'sleep_log'
+    | 'initial_assessment'
+    | 'latest_assessment'
+    | 'recommendation'
+    | 'previous_review'
+    | 'previous_plan';
+  sourceId?: string;
+  field: string;
+  observedDate: string;
+  signalKey: string;
+  severity: 'urgent_medical' | 'pediatrician_consult';
+  excerpt: string;
+}
+
+export interface LivingSafetyCoverage {
+  clientLogsScannedCount?: number;
+  oldestScannedDate?: string;
+  hasMoreUnfetchedLogs?: boolean | 'unknown';
+  digestTruncated?: boolean;
+}
+
 export interface LivingProfileContextPayload {
   profileId?: string;
   timezone?: string;
   sleepEnvironment?: string;
   fallingAsleepMethod?: string;
+  nightWakingFrequency?: string;
+  typicalNightWakingDuration?: string;
+  nightResettleMethod?: string;
+  primaryChallenge?: string;
   recentLogsSummary?: string;
   recentObservations?: string;
   previousAssessmentSummary?: string;
   missingOrUnknownNotes?: string;
+  historicalSafetyDigest?: LivingHistoricalDigestItem[];
+  safetyCoverage?: LivingSafetyCoverage;
+}
+
+export interface RawSleepPlanSafetyFields {
+  problem: string;
+  resettleMethod: string;
+  emotionalState: string;
+  truncatedFields: string[];
 }
 
 export interface ValidationResult {
   ok: true;
   data: SleepPlanInputs;
   livingContext?: LivingProfileContextPayload;
+  rawSafetyFields?: RawSleepPlanSafetyFields;
 }
 
 export interface ValidationError {
@@ -126,17 +163,51 @@ const LIVING_CONTEXT_ALLOWED_KEYS = new Set([
   'timezone',
   'sleepEnvironment',
   'fallingAsleepMethod',
+  'nightWakingFrequency',
+  'typicalNightWakingDuration',
+  'nightResettleMethod',
+  'primaryChallenge',
   'recentLogsSummary',
   'recentObservations',
   'previousAssessmentSummary',
   'missingOrUnknownNotes',
+  'historicalSafetyDigest',
+  'safetyCoverage',
+]);
+
+const DIGEST_ITEM_ALLOWED_KEYS = new Set([
+  'sourceType',
+  'sourceId',
+  'field',
+  'observedDate',
+  'signalKey',
+  'severity',
+  'excerpt',
+]);
+
+const DIGEST_SOURCE_TYPES = new Set([
+  'sleep_log',
+  'initial_assessment',
+  'latest_assessment',
+  'recommendation',
+  'previous_review',
+  'previous_plan',
+]);
+
+const SAFETY_COVERAGE_ALLOWED_KEYS = new Set([
+  'clientLogsScannedCount',
+  'oldestScannedDate',
+  'hasMoreUnfetchedLogs',
+  'digestTruncated',
 ]);
 
 /**
  * Strips control characters and neutralizes prompt-injection delimiters/markers
- * from untrusted parent-submitted text before inserting into prompts.
+ * from untrusted parent-submitted text WITHOUT truncating characters.
+ * Used for medical safety pre-screening so urgent keywords past prompt length caps
+ * are never silently discarded.
  */
-export function sanitizePromptText(value: unknown, maxLength: number): string {
+export function sanitizePromptTextNoTruncate(value: unknown): string {
   if (typeof value !== 'string') return '';
   return value
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
@@ -147,8 +218,15 @@ export function sanitizePromptText(value: unknown, maxLength: number): string {
     .replace(/PREMIUM_CONTENT_START/gi, '')
     .replace(/={5,}/g, '---')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLength);
+    .trim();
+}
+
+/**
+ * Strips control characters and neutralizes prompt-injection delimiters/markers
+ * from untrusted parent-submitted text before inserting into prompts.
+ */
+export function sanitizePromptText(value: unknown, maxLength: number): string {
+  return sanitizePromptTextNoTruncate(value).slice(0, maxLength);
 }
 
 export function sanitizeLivingContext(raw: unknown): LivingProfileContextPayload | undefined {
@@ -159,12 +237,22 @@ export function sanitizeLivingContext(raw: unknown): LivingProfileContextPayload
     timezone: sanitizePromptText(ctx.timezone, 64) || undefined,
     sleepEnvironment: sanitizePromptText(ctx.sleepEnvironment, 300) || undefined,
     fallingAsleepMethod: sanitizePromptText(ctx.fallingAsleepMethod, 200) || undefined,
+    nightWakingFrequency: sanitizePromptText(ctx.nightWakingFrequency, 100) || undefined,
+    typicalNightWakingDuration: sanitizePromptText(ctx.typicalNightWakingDuration, 100) || undefined,
+    nightResettleMethod: sanitizePromptText(ctx.nightResettleMethod, 200) || undefined,
+    primaryChallenge: sanitizePromptText(ctx.primaryChallenge, 1000) || undefined,
     recentLogsSummary: sanitizePromptText(ctx.recentLogsSummary, 1000) || undefined,
     recentObservations: sanitizePromptText(ctx.recentObservations, 600) || undefined,
     previousAssessmentSummary: sanitizePromptText(ctx.previousAssessmentSummary, 600) || undefined,
     missingOrUnknownNotes: sanitizePromptText(ctx.missingOrUnknownNotes, 400) || undefined,
+    ...(Array.isArray(ctx.historicalSafetyDigest) && ctx.historicalSafetyDigest.length > 0
+      ? { historicalSafetyDigest: ctx.historicalSafetyDigest as LivingHistoricalDigestItem[] }
+      : {}),
+    ...(ctx.safetyCoverage && typeof ctx.safetyCoverage === 'object' && !Array.isArray(ctx.safetyCoverage)
+      ? { safetyCoverage: ctx.safetyCoverage as LivingSafetyCoverage }
+      : {}),
   };
-  const hasAny = Object.values(cleaned).some(Boolean);
+  const hasAny = Object.values(cleaned).some((v) => v !== undefined);
   return hasAny ? cleaned : undefined;
 }
 
@@ -183,11 +271,15 @@ export function validateLivingContext(raw: unknown):
     return { ok: false, error: `Unsupported field(s) in livingContext: ${extra.join(', ')}.` };
   }
 
-  const limits: Array<[keyof LivingProfileContextPayload, number]> = [
+  const limits: Array<[Exclude<keyof LivingProfileContextPayload, 'historicalSafetyDigest' | 'safetyCoverage'>, number]> = [
     ['profileId', 128],
     ['timezone', 64],
     ['sleepEnvironment', 350],
     ['fallingAsleepMethod', 250],
+    ['nightWakingFrequency', 120],
+    ['typicalNightWakingDuration', 120],
+    ['nightResettleMethod', 250],
+    ['primaryChallenge', 1200],
     ['recentLogsSummary', 1200],
     ['recentObservations', 700],
     ['previousAssessmentSummary', 700],
@@ -217,7 +309,91 @@ export function validateLivingContext(raw: unknown):
     }
   }
 
-  return { ok: true, data: sanitizeLivingContext(ctx) };
+  if (ctx.historicalSafetyDigest !== undefined) {
+    if (!Array.isArray(ctx.historicalSafetyDigest)) {
+      return { ok: false, error: 'livingContext.historicalSafetyDigest must be an array.' };
+    }
+    if (ctx.historicalSafetyDigest.length > 20) {
+      return { ok: false, error: 'livingContext.historicalSafetyDigest accepts at most 20 items.' };
+    }
+    for (let i = 0; i < ctx.historicalSafetyDigest.length; i++) {
+      const item = ctx.historicalSafetyDigest[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, error: `livingContext.historicalSafetyDigest[${i}] must be an object.` };
+      }
+      const d = item as Record<string, unknown>;
+      const badKeys = findUnexpectedKeys(d, DIGEST_ITEM_ALLOWED_KEYS);
+      if (badKeys.length > 0) {
+        return { ok: false, error: `Unsupported field(s) in historicalSafetyDigest[${i}]: ${badKeys.join(', ')}.` };
+      }
+      if (typeof d.sourceType !== 'string' || !DIGEST_SOURCE_TYPES.has(d.sourceType)) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].sourceType is invalid.` };
+      }
+      if (d.sourceId !== undefined && d.sourceId !== '' && !isValidIdString(d.sourceId)) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].sourceId is invalid.` };
+      }
+      if (typeof d.field !== 'string' || !d.field.trim() || d.field.length > 64) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].field is invalid.` };
+      }
+      if (typeof d.observedDate !== 'string' || !isValidCalendarDate(d.observedDate)) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].observedDate must be a valid YYYY-MM-DD date.` };
+      }
+      if (typeof d.signalKey !== 'string' || !d.signalKey.trim() || d.signalKey.length > 80) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].signalKey is invalid.` };
+      }
+      if (d.severity !== 'urgent_medical' && d.severity !== 'pediatrician_consult') {
+        return { ok: false, error: `historicalSafetyDigest[${i}].severity is invalid.` };
+      }
+      if (typeof d.excerpt !== 'string' || d.excerpt.length > 120) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].excerpt must be a string within 120 characters.` };
+      }
+    }
+  }
+
+  if (ctx.safetyCoverage !== undefined) {
+    if (!ctx.safetyCoverage || typeof ctx.safetyCoverage !== 'object' || Array.isArray(ctx.safetyCoverage)) {
+      return { ok: false, error: 'livingContext.safetyCoverage must be an object.' };
+    }
+    const cov = ctx.safetyCoverage as Record<string, unknown>;
+    const badCovKeys = findUnexpectedKeys(cov, SAFETY_COVERAGE_ALLOWED_KEYS);
+    if (badCovKeys.length > 0) {
+      return { ok: false, error: `Unsupported field(s) in safetyCoverage: ${badCovKeys.join(', ')}.` };
+    }
+    if (
+      cov.clientLogsScannedCount !== undefined &&
+      (typeof cov.clientLogsScannedCount !== 'number' || !Number.isFinite(cov.clientLogsScannedCount) || cov.clientLogsScannedCount < 0)
+    ) {
+      return { ok: false, error: 'safetyCoverage.clientLogsScannedCount must be a non-negative number.' };
+    }
+    if (cov.oldestScannedDate !== undefined && cov.oldestScannedDate !== '' && !isValidCalendarDate(cov.oldestScannedDate)) {
+      return { ok: false, error: 'safetyCoverage.oldestScannedDate must be a valid YYYY-MM-DD date.' };
+    }
+    if (
+      cov.hasMoreUnfetchedLogs !== undefined &&
+      typeof cov.hasMoreUnfetchedLogs !== 'boolean' &&
+      cov.hasMoreUnfetchedLogs !== 'unknown'
+    ) {
+      return { ok: false, error: 'safetyCoverage.hasMoreUnfetchedLogs must be a boolean or "unknown".' };
+    }
+    if (cov.digestTruncated !== undefined && typeof cov.digestTruncated !== 'boolean') {
+      return { ok: false, error: 'safetyCoverage.digestTruncated must be a boolean.' };
+    }
+  }
+
+  const sanitized = sanitizeLivingContext(ctx);
+  if (sanitized && Array.isArray(sanitized.historicalSafetyDigest)) {
+    sanitized.historicalSafetyDigest = sanitized.historicalSafetyDigest.map((entry) => ({
+      sourceType: entry.sourceType,
+      ...(entry.sourceId ? { sourceId: entry.sourceId.trim() } : {}),
+      field: sanitizePromptText(entry.field, 64),
+      observedDate: entry.observedDate.trim(),
+      signalKey: entry.signalKey.trim(),
+      severity: entry.severity,
+      excerpt: sanitizePromptText(entry.excerpt, 120),
+    }));
+  }
+
+  return { ok: true, data: sanitized };
 }
 
 export function validateSleepPlanPayload(raw: unknown): ValidationResult | ValidationError {
@@ -312,14 +488,23 @@ export function validateSleepPlanPayload(raw: unknown): ValidationResult | Valid
     return { ok: false, error: 'Average night wakings must be between 0 and 15.' };
   }
 
-  const problem = sanitizePromptText(body.problem, 1000);
+  const rawProblemNoTrunc = sanitizePromptTextNoTruncate(body.problem);
+  const problem = rawProblemNoTrunc.slice(0, 1000);
   if (!problem) {
     return { ok: false, error: 'Please describe the main sleep challenge.' };
   }
 
+  const rawResettleNoTrunc = sanitizePromptTextNoTruncate(body.resettleMethod);
+  const rawEmotionalNoTrunc = sanitizePromptTextNoTruncate(body.emotionalState);
+
+  const truncatedFields: string[] = [];
+  if (rawProblemNoTrunc.length > 1000) truncatedFields.push('problem');
+  if (rawResettleNoTrunc.length > 300) truncatedFields.push('resettleMethod');
+  if (rawEmotionalNoTrunc.length > 200) truncatedFields.push('emotionalState');
+
   const wakeDuration = sanitizePromptText(body.wakeDuration, 50) || 'Not specified';
-  const resettleMethod = sanitizePromptText(body.resettleMethod, 300) || 'Not specified';
-  const emotionalState = sanitizePromptText(body.emotionalState, 200) || 'Seeking supportive guidance';
+  const resettleMethod = rawResettleNoTrunc.slice(0, 300) || 'Not specified';
+  const emotionalState = rawEmotionalNoTrunc.slice(0, 200) || 'Seeking supportive guidance';
   const parentStyle = sanitizePromptText(body.parentStyle, 200) || 'Balanced / Gentle approach';
 
   const livingCheck = validateLivingContext(body.livingContext);
@@ -348,6 +533,12 @@ export function validateSleepPlanPayload(raw: unknown): ValidationResult | Valid
       parentStyle,
     },
     ...(livingContext ? { livingContext } : {}),
+    rawSafetyFields: {
+      problem: rawProblemNoTrunc,
+      resettleMethod: rawResettleNoTrunc,
+      emotionalState: rawEmotionalNoTrunc,
+      truncatedFields,
+    },
   };
 }
 

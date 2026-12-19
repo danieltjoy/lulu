@@ -5,6 +5,7 @@ import {
   isValidIdString,
   isValidTimestampLike,
   sanitizePromptText,
+  sanitizePromptTextNoTruncate,
 } from './sleepValidation.ts';
 
 export type ProfileStatus = 'active' | 'archived';
@@ -131,6 +132,8 @@ export interface SleepInsightsResult {
 }
 
 export interface AdaptiveCheckInReviewContext {
+  id?: string;
+  observedDate?: string;
   coachMode?: string;
   childContextSummary?: string;
   improvements?: string[];
@@ -139,11 +142,59 @@ export interface AdaptiveCheckInReviewContext {
 }
 
 export interface AdaptiveCheckInRecommendationContext {
+  id?: string;
   title: string;
   description: string;
   status: string;
   parentFeedback?: string;
+  parentComment?: string;
   aiAction?: string;
+  reviewDate?: string;
+}
+
+export interface AdaptiveCheckInAssessmentContext {
+  id?: string;
+  observedDate?: string;
+  problem?: string;
+  resettleMethod?: string;
+}
+
+export interface AdaptiveCheckInDigestItem {
+  sourceType:
+    | 'sleep_log'
+    | 'initial_assessment'
+    | 'latest_assessment'
+    | 'recommendation'
+    | 'previous_review'
+    | 'previous_plan';
+  sourceId?: string;
+  field: string;
+  observedDate: string;
+  signalKey: string;
+  severity: 'urgent_medical' | 'pediatrician_consult';
+  excerpt: string;
+}
+
+export interface AdaptiveCheckInSafetyCoverage {
+  clientLogsScannedCount?: number;
+  oldestScannedDate?: string;
+  hasMoreUnfetchedLogs?: boolean | 'unknown';
+  digestTruncated?: boolean;
+}
+
+export interface AdaptiveCheckInRawSafetyFields {
+  parentFocus: string;
+  sleepEnvironment?: string;
+  primaryChallenge?: string;
+  logTexts: Array<{
+    id?: string;
+    date?: string;
+    parentNotes?: string;
+    notableChanges?: string;
+    fallingAsleepBehavior?: string;
+    resettledWith?: string;
+  }>;
+  truncatedFields: string[];
 }
 
 export interface AdaptiveCheckInInputs {
@@ -152,6 +203,11 @@ export interface AdaptiveCheckInInputs {
   parentFocus: string;
   latestReview?: AdaptiveCheckInReviewContext | null;
   activeRecommendations?: AdaptiveCheckInRecommendationContext[];
+  initialAssessmentSummary?: AdaptiveCheckInAssessmentContext | null;
+  latestAssessmentSummary?: AdaptiveCheckInAssessmentContext | null;
+  historicalSafetyDigest?: AdaptiveCheckInDigestItem[];
+  safetyCoverage?: AdaptiveCheckInSafetyCoverage;
+  rawSafetyFields?: AdaptiveCheckInRawSafetyFields;
 }
 
 const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -187,9 +243,30 @@ export function getTodayDateString(timezone?: string): string {
   return `${y}-${m}-${d}`;
 }
 
+function formatCalendarDateInTimezone(date: Date, timezone?: string): string | null {
+  if (!timezone || !timezone.trim()) return null;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone.trim(),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (!year || !month || !day) return null;
+    const formatted = `${year}-${month}-${day}`;
+    return DATE_REGEX.test(formatted) ? formatted : null;
+  } catch {
+    return null;
+  }
+}
+
 export function calculateAgeMonthsFromDob(
   dateOfBirth: string,
-  referenceDate?: Date
+  referenceDate?: Date | string,
+  timezone?: string
 ): { ageMonths: number; inToddlerRange: boolean; notice: string | null } | null {
   if (!DATE_REGEX.test(dateOfBirth)) return null;
   const [yStr, mStr, dStr] = dateOfBirth.split('-');
@@ -206,10 +283,29 @@ export function calculateAgeMonthsFromDob(
     return null;
   }
 
-  const ref = referenceDate || new Date();
-  const refYear = ref.getUTCFullYear();
-  const refMonth = ref.getUTCMonth();
-  const refDay = ref.getUTCDate();
+  let refYear: number;
+  let refMonth: number;
+  let refDay: number;
+
+  if (typeof referenceDate === 'string' && isValidCalendarDate(referenceDate)) {
+    const [ry, rm, rd] = referenceDate.trim().split('-').map(Number);
+    refYear = ry;
+    refMonth = rm - 1;
+    refDay = rd;
+  } else {
+    const ref = referenceDate instanceof Date ? referenceDate : new Date();
+    const tzDate = formatCalendarDateInTimezone(ref, timezone);
+    if (tzDate) {
+      const [ry, rm, rd] = tzDate.split('-').map(Number);
+      refYear = ry;
+      refMonth = rm - 1;
+      refDay = rd;
+    } else {
+      refYear = ref.getUTCFullYear();
+      refMonth = ref.getUTCMonth();
+      refDay = ref.getUTCDate();
+    }
+  }
 
   let months = (refYear - year) * 12 + (refMonth - month);
   if (refDay < day) months -= 1;
@@ -399,13 +495,16 @@ export function parseTimestampMs(ts: unknown): number {
   return 0;
 }
 
-export function formatTimestampDate(ts: unknown): string | null {
+export function formatTimestampDate(ts: unknown, timezone?: string): string | null {
   if (typeof ts === 'string' && DATE_REGEX.test(ts.trim())) {
     return ts.trim();
   }
   const ms = parseTimestampMs(ts);
   if (ms > 0) {
-    return new Date(ms).toISOString().slice(0, 10);
+    const dt = new Date(ms);
+    const tzDate = formatCalendarDateInTimezone(dt, timezone);
+    if (tzDate) return tzDate;
+    return dt.toISOString().slice(0, 10);
   }
   return null;
 }
@@ -834,9 +933,15 @@ const CHECK_IN_TOP_LEVEL_KEYS = new Set([
   'parentFocus',
   'latestReview',
   'activeRecommendations',
+  'initialAssessmentSummary',
+  'latestAssessmentSummary',
+  'historicalSafetyDigest',
+  'safetyCoverage',
 ]);
 
 const CHECK_IN_LATEST_REVIEW_KEYS = new Set([
+  'id',
+  'observedDate',
   'coachMode',
   'childContextSummary',
   'improvements',
@@ -852,7 +957,42 @@ const CHECK_IN_ACTIVE_REC_KEYS = new Set([
   'description',
   'status',
   'parentFeedback',
+  'parentComment',
   'aiAction',
+  'reviewDate',
+]);
+
+const CHECK_IN_ASSESSMENT_SUMMARY_KEYS = new Set([
+  'id',
+  'observedDate',
+  'problem',
+  'resettleMethod',
+]);
+
+const CHECK_IN_DIGEST_ITEM_KEYS = new Set([
+  'sourceType',
+  'sourceId',
+  'field',
+  'observedDate',
+  'signalKey',
+  'severity',
+  'excerpt',
+]);
+
+const CHECK_IN_DIGEST_SOURCE_TYPES = new Set([
+  'sleep_log',
+  'initial_assessment',
+  'latest_assessment',
+  'recommendation',
+  'previous_review',
+  'previous_plan',
+]);
+
+const CHECK_IN_SAFETY_COVERAGE_KEYS = new Set([
+  'clientLogsScannedCount',
+  'oldestScannedDate',
+  'hasMoreUnfetchedLogs',
+  'digestTruncated',
 ]);
 
 const ALLOWED_CHECKIN_REC_STATUSES = new Set([
@@ -1131,7 +1271,7 @@ export function validateSleepLogInput(
     return { ok: false, error: 'Log date must be a valid calendar date in YYYY-MM-DD format.' };
   }
 
-  if (body.wakeTime !== undefined && typeof body.wakeTime !== 'string') {
+  if (body.wakeTime !== undefined && body.wakeTime !== null && typeof body.wakeTime !== 'string') {
     return { ok: false, error: 'Wake time must be a string.' };
   }
   const wakeTime = typeof body.wakeTime === 'string' ? body.wakeTime.trim() : '';
@@ -1139,7 +1279,7 @@ export function validateSleepLogInput(
     return { ok: false, error: 'Wake time must be a valid HH:MM time or left blank.' };
   }
 
-  if (body.bedtime !== undefined && typeof body.bedtime !== 'string') {
+  if (body.bedtime !== undefined && body.bedtime !== null && typeof body.bedtime !== 'string') {
     return { ok: false, error: 'Bedtime must be a string.' };
   }
   const bedtime = typeof body.bedtime === 'string' ? body.bedtime.trim() : '';
@@ -1147,7 +1287,7 @@ export function validateSleepLogInput(
     return { ok: false, error: 'Bedtime must be a valid HH:MM time or left blank.' };
   }
 
-  if (body.fellAsleepTime !== undefined && typeof body.fellAsleepTime !== 'string') {
+  if (body.fellAsleepTime !== undefined && body.fellAsleepTime !== null && typeof body.fellAsleepTime !== 'string') {
     return { ok: false, error: 'Fell-asleep time must be a string.' };
   }
   const fellAsleepTime = typeof body.fellAsleepTime === 'string' ? body.fellAsleepTime.trim() : '';
@@ -1155,15 +1295,15 @@ export function validateSleepLogInput(
     return { ok: false, error: 'Fell-asleep time must be a valid HH:MM time or left blank.' };
   }
 
-  if (body.napSkipped !== undefined && typeof body.napSkipped !== 'boolean') {
+  if (body.napSkipped !== undefined && body.napSkipped !== null && typeof body.napSkipped !== 'boolean') {
     return { ok: false, error: 'napSkipped must be a boolean.' };
   }
   const napSkipped = body.napSkipped === true;
 
-  if (body.napStart !== undefined && typeof body.napStart !== 'string') {
+  if (body.napStart !== undefined && body.napStart !== null && typeof body.napStart !== 'string') {
     return { ok: false, error: 'Nap start time must be a string.' };
   }
-  if (body.napEnd !== undefined && typeof body.napEnd !== 'string') {
+  if (body.napEnd !== undefined && body.napEnd !== null && typeof body.napEnd !== 'string') {
     return { ok: false, error: 'Nap end time must be a string.' };
   }
   const napStart = napSkipped ? '' : (typeof body.napStart === 'string' ? body.napStart.trim() : '');
@@ -1184,7 +1324,7 @@ export function validateSleepLogInput(
     const computedNap = computeNapMinutes(napStart, napEnd);
     if (computedNap !== null) {
       napDurationMinutes = computedNap;
-    } else if (body.napDurationMinutes !== undefined && body.napDurationMinutes !== '') {
+    } else if (body.napDurationMinutes !== undefined && body.napDurationMinutes !== null && body.napDurationMinutes !== '') {
       const nDur = Number(body.napDurationMinutes);
       if (!Number.isFinite(nDur) || nDur < 0 || nDur > 360) {
         return { ok: false, error: 'Nap duration must be between 0 and 360 minutes.' };
@@ -1198,7 +1338,7 @@ export function validateSleepLogInput(
   let napCount: number | undefined;
   if (napSkipped) {
     napCount = 0;
-  } else if (body.napCount !== undefined && body.napCount !== '') {
+  } else if (body.napCount !== undefined && body.napCount !== null && body.napCount !== '') {
     const nc = Number(body.napCount);
     if (!Number.isFinite(nc) || nc < 0 || nc > 5) {
       return { ok: false, error: 'Nap count must be between 0 and 5.' };
@@ -1209,7 +1349,7 @@ export function validateSleepLogInput(
   }
 
   let nightWakingsCount: number | undefined;
-  if (body.nightWakingsCount !== undefined && body.nightWakingsCount !== '') {
+  if (body.nightWakingsCount !== undefined && body.nightWakingsCount !== null && body.nightWakingsCount !== '') {
     const nwc = typeof body.nightWakingsCount === 'number'
       ? body.nightWakingsCount
       : Number(body.nightWakingsCount);
@@ -1220,7 +1360,11 @@ export function validateSleepLogInput(
   }
 
   let nightWakingDurationMinutes: number | undefined;
-  if (body.nightWakingDurationMinutes !== undefined && body.nightWakingDurationMinutes !== '') {
+  if (
+    body.nightWakingDurationMinutes !== undefined &&
+    body.nightWakingDurationMinutes !== null &&
+    body.nightWakingDurationMinutes !== ''
+  ) {
     const nwd = Number(body.nightWakingDurationMinutes);
     if (!Number.isFinite(nwd) || nwd < 0 || nwd > 600) {
       return { ok: false, error: 'Night waking duration must be between 0 and 600 minutes.' };
@@ -1230,6 +1374,7 @@ export function validateSleepLogInput(
 
   if (
     body.neededParentAssistance !== undefined &&
+    body.neededParentAssistance !== null &&
     body.neededParentAssistance !== '' &&
     body.neededParentAssistance !== 'yes' &&
     body.neededParentAssistance !== 'no' &&
@@ -1246,6 +1391,7 @@ export function validateSleepLogInput(
 
   if (
     body.parentFeeling !== undefined &&
+    body.parentFeeling !== null &&
     body.parentFeeling !== '' &&
     body.parentFeeling !== 'calm' &&
     body.parentFeeling !== 'hopeful' &&
@@ -1266,6 +1412,7 @@ export function validateSleepLogInput(
 
   if (
     body.followedRoutine !== undefined &&
+    body.followedRoutine !== null &&
     body.followedRoutine !== '' &&
     body.followedRoutine !== 'yes' &&
     body.followedRoutine !== 'mostly' &&
@@ -1281,7 +1428,7 @@ export function validateSleepLogInput(
       : undefined;
 
   for (const boolField of ['resistedBedtime', 'wokeCrying', 'requiredComfort', 'isEstimated'] as const) {
-    if (body[boolField] !== undefined && typeof body[boolField] !== 'boolean') {
+    if (body[boolField] !== undefined && body[boolField] !== null && typeof body[boolField] !== 'boolean') {
       return { ok: false, error: `${boolField} must be a boolean.` };
     }
   }
@@ -1293,7 +1440,7 @@ export function validateSleepLogInput(
     ['parentNotes', 600],
   ];
   for (const [field, maxLen] of textBounds) {
-    if (body[field] !== undefined) {
+    if (body[field] !== undefined && body[field] !== null) {
       if (typeof body[field] !== 'string') {
         return { ok: false, error: `${field} must be a string.` };
       }
@@ -1318,7 +1465,14 @@ export function validateSleepLogInput(
       nightWakingsCount !== undefined ||
       parentNotes ||
       notableChanges ||
-      fallingAsleepBehavior
+      fallingAsleepBehavior ||
+      followedRoutine ||
+      parentFeeling ||
+      resettledWith ||
+      neededParentAssistance ||
+      body.resistedBedtime === true ||
+      body.wokeCrying === true ||
+      body.requiredComfort === true
   );
 
   if (!hasAtLeastOneObservation) {
@@ -1406,8 +1560,12 @@ export function validateAdaptiveCheckInPayload(
   const seenLogIds = new Set<string>();
   const seenLogProfileIds = new Set<string>();
 
+  const truncatedFields: string[] = [];
+  const rawLogTexts: AdaptiveCheckInRawSafetyFields['logTexts'] = [];
+
   for (let i = 0; i < body.logs.length; i++) {
-    const check = validateSleepLogInput(body.logs[i], {
+    const rawLogObj = body.logs[i] as Record<string, unknown> | null;
+    const check = validateSleepLogInput(rawLogObj, {
       strictKeys: true,
       expectedProfileId: profileId,
       expectedUserId: authenticatedUid,
@@ -1428,6 +1586,24 @@ export function validateAdaptiveCheckInPayload(
         return { ok: false, status: 400, error: 'Sleep logs cannot mix multiple child profiles in a single request.' };
       }
     }
+    if (rawLogObj && typeof rawLogObj === 'object') {
+      const pn = sanitizePromptTextNoTruncate(rawLogObj.parentNotes);
+      const nc = sanitizePromptTextNoTruncate(rawLogObj.notableChanges);
+      const fb = sanitizePromptTextNoTruncate(rawLogObj.fallingAsleepBehavior);
+      const rw = sanitizePromptTextNoTruncate(rawLogObj.resettledWith);
+      if (pn.length > 500) truncatedFields.push(`logs[${i}].parentNotes`);
+      if (nc.length > 300) truncatedFields.push(`logs[${i}].notableChanges`);
+      if (fb.length > 200) truncatedFields.push(`logs[${i}].fallingAsleepBehavior`);
+      if (rw.length > 300) truncatedFields.push(`logs[${i}].resettledWith`);
+      rawLogTexts.push({
+        id: check.data.id,
+        date: check.data.date,
+        ...(pn ? { parentNotes: pn } : {}),
+        ...(nc ? { notableChanges: nc } : {}),
+        ...(fb ? { fallingAsleepBehavior: fb } : {}),
+        ...(rw ? { resettledWith: rw } : {}),
+      });
+    }
     validatedLogs.push(check.data);
   }
 
@@ -1439,7 +1615,9 @@ export function validateAdaptiveCheckInPayload(
       return { ok: false, status: 400, error: 'parentFocus exceeds maximum length of 600 characters.' };
     }
   }
-  const parentFocus = sanitizePromptText(body.parentFocus, 500) || 'Optimising schedule consistency and reducing night wakings';
+  const rawParentFocus = sanitizePromptTextNoTruncate(body.parentFocus);
+  if (rawParentFocus.length > 500) truncatedFields.push('parentFocus');
+  const parentFocus = rawParentFocus.slice(0, 500) || 'Optimising schedule consistency and reducing night wakings';
 
   let latestReview: AdaptiveCheckInReviewContext | null = null;
   if (body.latestReview !== undefined && body.latestReview !== null) {
@@ -1450,6 +1628,12 @@ export function validateAdaptiveCheckInPayload(
     const lrUnexpected = findUnexpectedKeys(lr, CHECK_IN_LATEST_REVIEW_KEYS);
     if (lrUnexpected.length > 0) {
       return { ok: false, status: 400, error: `Unsupported field(s) in latestReview: ${lrUnexpected.join(', ')}.` };
+    }
+    if (lr.id !== undefined && lr.id !== '' && !isValidIdString(lr.id)) {
+      return { ok: false, status: 400, error: 'latestReview.id is invalid.' };
+    }
+    if (lr.observedDate !== undefined && lr.observedDate !== '' && !isValidCalendarDate(lr.observedDate)) {
+      return { ok: false, status: 400, error: 'latestReview.observedDate must be a valid YYYY-MM-DD date.' };
     }
     if (lr.coachMode !== undefined && (typeof lr.coachMode !== 'string' || !ALLOWED_COACH_ACTION_SET.has(lr.coachMode))) {
       return { ok: false, status: 400, error: 'latestReview.coachMode is invalid.' };
@@ -1471,18 +1655,29 @@ export function validateAdaptiveCheckInPayload(
     ) {
       return { ok: false, status: 400, error: 'latestReview.areasNeedingAttention must be an array of up to 6 strings.' };
     }
-    const summary = sanitizePromptText(lr.childContextSummary, 600);
-    if (summary) {
+    const rawSummary = sanitizePromptTextNoTruncate(lr.childContextSummary);
+    if (rawSummary.length > 600) truncatedFields.push('latestReview.childContextSummary');
+    const summary = rawSummary.slice(0, 600);
+    const coachMode = sanitizePromptText(lr.coachMode, 32) || undefined;
+    const improvements = Array.isArray(lr.improvements)
+      ? lr.improvements.slice(0, 4).map((x) => sanitizePromptText(x, 200)).filter(Boolean)
+      : undefined;
+    const areasNeedingAttention = Array.isArray(lr.areasNeedingAttention)
+      ? lr.areasNeedingAttention.slice(0, 6).map((x) => sanitizePromptTextNoTruncate(x).slice(0, 240)).filter(Boolean)
+      : undefined;
+    const nextReviewSuggested = sanitizePromptText(lr.nextReviewSuggested, 200) || undefined;
+
+    // IMPORTANT (F-06-02): Preserve latestReview even when childContextSummary is empty so
+    // coachMode === 'escalate' and areasNeedingAttention are never silently dropped.
+    if (summary || coachMode || (areasNeedingAttention && areasNeedingAttention.length > 0) || nextReviewSuggested || (improvements && improvements.length > 0)) {
       latestReview = {
-        coachMode: sanitizePromptText(lr.coachMode, 32) || undefined,
-        childContextSummary: summary,
-        improvements: Array.isArray(lr.improvements)
-          ? lr.improvements.slice(0, 4).map((x) => sanitizePromptText(x, 200)).filter(Boolean)
-          : undefined,
-        areasNeedingAttention: Array.isArray(lr.areasNeedingAttention)
-          ? lr.areasNeedingAttention.slice(0, 4).map((x) => sanitizePromptText(x, 200)).filter(Boolean)
-          : undefined,
-        nextReviewSuggested: sanitizePromptText(lr.nextReviewSuggested, 200) || undefined,
+        ...(typeof lr.id === 'string' && lr.id.trim() ? { id: lr.id.trim() } : {}),
+        ...(typeof lr.observedDate === 'string' && lr.observedDate.trim() ? { observedDate: lr.observedDate.trim() } : {}),
+        ...(coachMode ? { coachMode } : {}),
+        ...(summary ? { childContextSummary: summary } : {}),
+        ...(improvements && improvements.length > 0 ? { improvements } : {}),
+        ...(areasNeedingAttention && areasNeedingAttention.length > 0 ? { areasNeedingAttention } : {}),
+        ...(nextReviewSuggested ? { nextReviewSuggested } : {}),
       };
     }
   }
@@ -1533,23 +1728,158 @@ export function validateAdaptiveCheckInPayload(
       if (r.parentFeedback !== undefined && (typeof r.parentFeedback !== 'string' || !ALLOWED_CHECKIN_FEEDBACK.has(r.parentFeedback))) {
         return { ok: false, status: 400, error: 'activeRecommendations contains an invalid parentFeedback value.' };
       }
+      if (r.parentComment !== undefined && (typeof r.parentComment !== 'string' || r.parentComment.length > 350)) {
+        return { ok: false, status: 400, error: 'activeRecommendations.parentComment must be a string within 350 characters.' };
+      }
       if (r.aiAction !== undefined && (typeof r.aiAction !== 'string' || !ALLOWED_COACH_ACTION_SET.has(r.aiAction))) {
         return { ok: false, status: 400, error: 'activeRecommendations contains an invalid aiAction value.' };
+      }
+      if (r.reviewDate !== undefined && r.reviewDate !== '' && (typeof r.reviewDate !== 'string' || r.reviewDate.length > 40)) {
+        return { ok: false, status: 400, error: 'activeRecommendations.reviewDate is invalid.' };
       }
       const title = sanitizePromptText(r.title, 120);
       const description = sanitizePromptText(r.description, 320);
       if (!title || !description) {
         return { ok: false, status: 400, error: 'Each activeRecommendation requires a non-empty title and description.' };
       }
+      const rawComment = sanitizePromptTextNoTruncate(r.parentComment);
+      if (rawComment.length > 300) truncatedFields.push('activeRecommendations.parentComment');
       activeRecommendations.push({
+        ...(typeof r.id === 'string' && r.id.trim() ? { id: r.id.trim() } : {}),
         title,
         description,
         status: r.status,
         parentFeedback: typeof r.parentFeedback === 'string' ? r.parentFeedback : undefined,
+        ...(rawComment ? { parentComment: rawComment } : {}),
         aiAction: typeof r.aiAction === 'string' ? r.aiAction : undefined,
+        ...(typeof r.reviewDate === 'string' && r.reviewDate.trim() ? { reviewDate: r.reviewDate.trim() } : {}),
       });
     }
   }
+
+  const parseAssessmentSummary = (
+    raw: unknown,
+    label: string
+  ): { ok: true; data: AdaptiveCheckInAssessmentContext | null } | { ok: false; status: 400; error: string } => {
+    if (raw === undefined || raw === null) return { ok: true, data: null };
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, status: 400, error: `${label} must be an object or null.` };
+    }
+    const obj = raw as Record<string, unknown>;
+    const bad = findUnexpectedKeys(obj, CHECK_IN_ASSESSMENT_SUMMARY_KEYS);
+    if (bad.length > 0) {
+      return { ok: false, status: 400, error: `Unsupported field(s) in ${label}: ${bad.join(', ')}.` };
+    }
+    if (obj.id !== undefined && obj.id !== '' && !isValidIdString(obj.id)) {
+      return { ok: false, status: 400, error: `${label}.id is invalid.` };
+    }
+    if (obj.observedDate !== undefined && obj.observedDate !== '' && !isValidCalendarDate(obj.observedDate)) {
+      return { ok: false, status: 400, error: `${label}.observedDate must be a valid YYYY-MM-DD date.` };
+    }
+    if (obj.problem !== undefined && (typeof obj.problem !== 'string' || obj.problem.length > 1200)) {
+      return { ok: false, status: 400, error: `${label}.problem exceeds maximum length.` };
+    }
+    if (obj.resettleMethod !== undefined && (typeof obj.resettleMethod !== 'string' || obj.resettleMethod.length > 350)) {
+      return { ok: false, status: 400, error: `${label}.resettleMethod exceeds maximum length.` };
+    }
+    const prob = sanitizePromptTextNoTruncate(obj.problem);
+    const resM = sanitizePromptTextNoTruncate(obj.resettleMethod);
+    if (prob.length > 1000) truncatedFields.push(`${label}.problem`);
+    if (resM.length > 300) truncatedFields.push(`${label}.resettleMethod`);
+    return {
+      ok: true,
+      data: {
+        ...(typeof obj.id === 'string' && obj.id.trim() ? { id: obj.id.trim() } : {}),
+        ...(typeof obj.observedDate === 'string' && obj.observedDate.trim() ? { observedDate: obj.observedDate.trim() } : {}),
+        ...(prob ? { problem: prob } : {}),
+        ...(resM ? { resettleMethod: resM } : {}),
+      },
+    };
+  };
+
+  const initAssmRes = parseAssessmentSummary(body.initialAssessmentSummary, 'initialAssessmentSummary');
+  if (!initAssmRes.ok) return initAssmRes as { ok: false; status: 400; error: string };
+  const latestAssmRes = parseAssessmentSummary(body.latestAssessmentSummary, 'latestAssessmentSummary');
+  if (!latestAssmRes.ok) return latestAssmRes as { ok: false; status: 400; error: string };
+
+  let historicalSafetyDigest: AdaptiveCheckInDigestItem[] | undefined;
+  if (body.historicalSafetyDigest !== undefined) {
+    if (!Array.isArray(body.historicalSafetyDigest) || body.historicalSafetyDigest.length > 20) {
+      return { ok: false, status: 400, error: 'historicalSafetyDigest must be an array of at most 20 items.' };
+    }
+    historicalSafetyDigest = [];
+    for (let i = 0; i < body.historicalSafetyDigest.length; i++) {
+      const item = body.historicalSafetyDigest[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}] must be an object.` };
+      }
+      const d = item as Record<string, unknown>;
+      const bad = findUnexpectedKeys(d, CHECK_IN_DIGEST_ITEM_KEYS);
+      if (bad.length > 0) {
+        return { ok: false, status: 400, error: `Unsupported field(s) in historicalSafetyDigest[${i}]: ${bad.join(', ')}.` };
+      }
+      if (typeof d.sourceType !== 'string' || !CHECK_IN_DIGEST_SOURCE_TYPES.has(d.sourceType)) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].sourceType is invalid.` };
+      }
+      if (d.sourceId !== undefined && d.sourceId !== '' && !isValidIdString(d.sourceId)) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].sourceId is invalid.` };
+      }
+      if (typeof d.field !== 'string' || !d.field.trim() || d.field.length > 64) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].field is invalid.` };
+      }
+      if (typeof d.observedDate !== 'string' || !isValidCalendarDate(d.observedDate)) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].observedDate must be a valid YYYY-MM-DD date.` };
+      }
+      if (typeof d.signalKey !== 'string' || !d.signalKey.trim() || d.signalKey.length > 80) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].signalKey is invalid.` };
+      }
+      if (d.severity !== 'urgent_medical' && d.severity !== 'pediatrician_consult') {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].severity is invalid.` };
+      }
+      if (typeof d.excerpt !== 'string' || d.excerpt.length > 120) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].excerpt must be a string within 120 characters.` };
+      }
+      historicalSafetyDigest.push({
+        sourceType: d.sourceType as AdaptiveCheckInDigestItem['sourceType'],
+        ...(typeof d.sourceId === 'string' && d.sourceId.trim() ? { sourceId: d.sourceId.trim() } : {}),
+        field: sanitizePromptText(d.field, 64),
+        observedDate: d.observedDate.trim(),
+        signalKey: d.signalKey.trim(),
+        severity: d.severity,
+        excerpt: sanitizePromptText(d.excerpt, 120),
+      });
+    }
+  }
+
+  let safetyCoverage: AdaptiveCheckInSafetyCoverage | undefined;
+  if (body.safetyCoverage !== undefined) {
+    if (!body.safetyCoverage || typeof body.safetyCoverage !== 'object' || Array.isArray(body.safetyCoverage)) {
+      return { ok: false, status: 400, error: 'safetyCoverage must be an object.' };
+    }
+    const cov = body.safetyCoverage as Record<string, unknown>;
+    const bad = findUnexpectedKeys(cov, CHECK_IN_SAFETY_COVERAGE_KEYS);
+    if (bad.length > 0) {
+      return { ok: false, status: 400, error: `Unsupported field(s) in safetyCoverage: ${bad.join(', ')}.` };
+    }
+    safetyCoverage = {
+      ...(typeof cov.clientLogsScannedCount === 'number' && Number.isFinite(cov.clientLogsScannedCount) && cov.clientLogsScannedCount >= 0
+        ? { clientLogsScannedCount: Math.round(cov.clientLogsScannedCount) }
+        : {}),
+      ...(typeof cov.oldestScannedDate === 'string' && isValidCalendarDate(cov.oldestScannedDate)
+        ? { oldestScannedDate: cov.oldestScannedDate }
+        : {}),
+      ...(typeof cov.hasMoreUnfetchedLogs === 'boolean' || cov.hasMoreUnfetchedLogs === 'unknown'
+        ? { hasMoreUnfetchedLogs: cov.hasMoreUnfetchedLogs }
+        : {}),
+      ...(typeof cov.digestTruncated === 'boolean' ? { digestTruncated: cov.digestTruncated } : {}),
+    };
+  }
+
+  const rawProfileObj = body.profile as Record<string, unknown>;
+  const rawSleepEnv = sanitizePromptTextNoTruncate(rawProfileObj.sleepEnvironment);
+  const rawPrimaryChal = sanitizePromptTextNoTruncate(rawProfileObj.primaryChallenge);
+  if (rawSleepEnv.length > 300) truncatedFields.push('profile.sleepEnvironment');
+  if (rawPrimaryChal.length > 1000) truncatedFields.push('profile.primaryChallenge');
 
   return {
     ok: true,
@@ -1562,6 +1892,17 @@ export function validateAdaptiveCheckInPayload(
       parentFocus,
       ...(latestReview ? { latestReview } : {}),
       ...(activeRecommendations.length > 0 ? { activeRecommendations } : {}),
+      ...(initAssmRes.data ? { initialAssessmentSummary: initAssmRes.data } : {}),
+      ...(latestAssmRes.data ? { latestAssessmentSummary: latestAssmRes.data } : {}),
+      ...(historicalSafetyDigest && historicalSafetyDigest.length > 0 ? { historicalSafetyDigest } : {}),
+      ...(safetyCoverage ? { safetyCoverage } : {}),
+      rawSafetyFields: {
+        parentFocus: rawParentFocus,
+        ...(rawSleepEnv ? { sleepEnvironment: rawSleepEnv } : {}),
+        ...(rawPrimaryChal ? { primaryChallenge: rawPrimaryChal } : {}),
+        logTexts: rawLogTexts,
+        truncatedFields,
+      },
     },
   };
 }

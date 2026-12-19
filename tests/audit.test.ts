@@ -19,6 +19,7 @@ import {
   computeNapMinutes,
   computeOvernightMinutes,
   filterSleepLogsByRange,
+  formatTimestampDate,
   generateSleepInsights,
   getTodayDateString,
   shiftDateString,
@@ -33,19 +34,40 @@ import {
   classifyGeminiError,
   computeRetryDelayMs,
 } from '../src/utils/geminiRetry.ts';
-import { analyzeSleepPatterns, deduplicateSleepLogsByDate } from '../src/services/sleepPatternAnalyzer.ts';
+import {
+  analyzeSleepPatterns,
+  computeAdaptiveCheckInMetrics,
+  deduplicateSleepLogsByDate,
+} from '../src/services/sleepPatternAnalyzer.ts';
 import {
   buildChildSleepContext,
   validateAdaptiveReviewPayload,
 } from '../src/services/sleepContextService.ts';
 import {
   buildMedicalEscalationReview,
+  classifyClauseMatchesForRule,
   containsUnsafeSleepAdvice,
+  MEDICAL_SIGNAL_RULE_MAP,
   screenInputForMedicalRedFlags,
   validateAndSanitizeAdaptiveReviewJson,
   validateRecommendationStatusTransition,
   validateRecommendationUpdatePayload,
 } from '../src/utils/adaptiveSafety.ts';
+import {
+  buildAdaptiveCheckInSafetyInput,
+  buildAdaptiveReviewSafetyInput,
+  buildGenerateSleepPlanSafetyInput,
+  buildHistoricalSafetyDigest,
+  composeLevel2ValidatedMarkdown,
+  evaluateMedicalSafetyGate,
+  isLevel1EscalationNotice,
+  LEVEL1_ESCALATION_HEADING,
+  LEVEL2_CONSULT_HEADING,
+  MAX_HISTORICAL_DIGEST_ENTRIES,
+  MedicalSafetyGateInput,
+  UNATTRIBUTED_ESCALATION_SIGNAL_KEY,
+  validateHistoricalSafetyDigest,
+} from '../src/utils/medicalSafetyGate.ts';
 import {
   buildAdaptiveCoachPrompts,
   generateAdaptiveSleepReview,
@@ -58,6 +80,34 @@ import {
   selectFrontendFirebaseConfig,
   validatePublicFirebaseConfig,
 } from '../src/utils/firebaseEnv.ts';
+import {
+  createSingleFlightPopupRunner,
+  formatFirebaseAuthError,
+} from '../src/utils/authPopupGuard.ts';
+import {
+  ORDERED_QUERY_SPECS,
+  computePaginatedFetchLimit,
+  executeQueryWithIndexFallback,
+  isFirestoreIndexError,
+  isOrderedFirestoreQueriesEnabled,
+  mergePaginatedSleepLogs,
+  slicePaginatedItems,
+  sortChildProfilesForUser,
+  sortSleepLogsDescending,
+} from '../src/utils/firestoreQueryConfig.ts';
+import {
+  buildMergedDailyCheckInPayload,
+  mergeCheckInParentNotes,
+  resolveCheckInTargetLog,
+} from '../src/utils/dailyCheckInMerge.ts';
+import {
+  SLEEP_LOG_BOOLEAN_FIELDS,
+  SLEEP_LOG_ENUM_FIELDS,
+  SLEEP_LOG_NUMBER_FIELDS,
+  SLEEP_LOG_STRING_FIELDS,
+  buildSleepLogUpdatePlan,
+  isDateKeyedSleepLogId,
+} from '../src/utils/sleepLogUpdate.ts';
 
 const validInput = {
   motherName: 'Sarah',
@@ -1491,10 +1541,11 @@ describe('N. Phase 3 Audit Enhancements & Section 12 Adaptive Scenarios (A–G)'
     assert.equal(containsUnsafeSleepAdvice('Keep a calm dark room and brief reassuring check-ins.'), null);
 
     // Check server check-in & sleep plan routes contain urgent medical short-circuit and validated SSE guard
+    // Updated for F-06 Phase A: both routes evaluate the shared medicalSafetyGate.
     const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
-    assert.match(serverSrc, /if \(checkInPreScreen\.hasUrgentRedFlag\)/);
-    assert.match(serverSrc, /if \(preScreen\.hasUrgentRedFlag\)/);
-    assert.match(serverSrc, /generateValidatedMarkdownSse\(res, prompt, systemInstruction\)/);
+    assert.match(serverSrc, /if \(checkInSafetyGate\.recommendedAction === "block_and_escalate"\)/);
+    assert.match(serverSrc, /if \(planSafetyGate\.recommendedAction === "block_and_escalate"\)/);
+    assert.match(serverSrc, /generateValidatedMarkdownSse\(res, prompt, systemInstruction,/);
     assert.equal(serverSrc.includes('streamGeminiSse('), false);
   });
 });
@@ -3567,7 +3618,8 @@ describe('V. Stage 6B Production-ID Rejection, Environment Separation & Staging 
     const indexesJson = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'firestore.indexes.json'), 'utf8')
     );
-    assert.deepEqual(indexesJson, { indexes: [], fieldOverrides: [] });
+    assert.ok(Array.isArray(indexesJson.indexes) && indexesJson.indexes.length === 6);
+    assert.deepEqual(indexesJson.fieldOverrides, []);
 
     const dockerignore = fs.readFileSync(
       path.resolve(process.cwd(), '.dockerignore'),
@@ -3623,6 +3675,1875 @@ describe('V. Stage 6B Production-ID Rejection, Environment Separation & Staging 
     assert.equal(fallbackApp.includes('../firebase'), false);
     assert.equal(fallbackApp.includes(PRODUCTION_FIREBASE_PROJECT_ID), false);
     assert.equal(fallbackApp.includes(PRODUCTION_FIRESTORE_DATABASE_ID), false);
+  });
+});
+
+describe('W. Single-Flight Auth Popup Guard & Cancelled Popup Handling', () => {
+  it('deduplicates concurrent login clicks so signInWithPopup is invoked only once', async () => {
+    const runner = createSingleFlightPopupRunner<string | null>();
+    let launches = 0;
+    let release!: (val: string) => void;
+    const launcher = () => {
+      launches += 1;
+      return new Promise<string | null>((resolve) => {
+        release = resolve;
+      });
+    };
+
+    assert.equal(runner.isInFlight(), false);
+    const p1 = runner.run(launcher);
+    assert.equal(runner.isInFlight(), true);
+    const p2 = runner.run(launcher);
+    const p3 = runner.run(launcher);
+    assert.equal(launches, 1);
+
+    release('uid_parent_1');
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1, 'uid_parent_1');
+    assert.equal(r2, 'uid_parent_1');
+    assert.equal(r3, 'uid_parent_1');
+    assert.equal(runner.isInFlight(), false);
+
+    // Subsequent sequential login call after completion runs cleanly
+    const r4 = await runner.run(async () => {
+      launches += 1;
+      return 'uid_parent_2';
+    });
+    assert.equal(launches, 2);
+    assert.equal(r4, 'uid_parent_2');
+  });
+
+  it('releases single-flight lock even when popup fails and maps auth errors safely', async () => {
+    const runner = createSingleFlightPopupRunner<string | null>();
+    await assert.rejects(
+      runner.run(async () => {
+        throw { code: 'auth/cancelled-popup-request' };
+      })
+    );
+    assert.equal(runner.isInFlight(), false);
+
+    assert.equal(formatFirebaseAuthError({ code: 'auth/cancelled-popup-request' }), null);
+    assert.equal(formatFirebaseAuthError({ code: 'auth/popup-closed-by-user' }), null);
+    assert.match(
+      formatFirebaseAuthError({ code: 'auth/popup-blocked' }) || '',
+      /popup was blocked/i
+    );
+    assert.match(
+      formatFirebaseAuthError({ code: 'auth/unauthorized-domain' }) || '',
+      /not authorized/i
+    );
+    assert.match(
+      formatFirebaseAuthError({ code: 'auth/network-request-failed' }) || '',
+      /Network error/i
+    );
+  });
+});
+
+describe('Suite X: F-01 Firestore Query Ordering, Indexing, Flag Gating & Pagination', () => {
+  it('keeps firestore.indexes.json aligned with all required composite indexes and zero single-field indexes', () => {
+    const raw = fs.readFileSync(path.join(process.cwd(), 'firestore.indexes.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    assert.ok(Array.isArray(parsed.indexes));
+    assert.equal(parsed.indexes.length, 6);
+    assert.deepEqual(parsed.fieldOverrides, []);
+
+    const compositeSpecs = ORDERED_QUERY_SPECS.filter((s) => s.requiresCompositeIndex);
+    assert.equal(compositeSpecs.length, 6);
+
+    for (const spec of compositeSpecs) {
+      const idx = parsed.indexes.find((item: any) => item.collectionGroup === spec.id);
+      assert.ok(idx, `Missing composite index for ${spec.id}`);
+      assert.equal(idx.queryScope, 'COLLECTION');
+      // Must never deploy a single-field index inside "indexes"
+      assert.ok(idx.fields.length >= 2, `Composite index for ${spec.id} must have >= 2 fields`);
+      assert.equal(idx.fields[0].fieldPath, 'userId');
+      assert.equal(idx.fields[0].order, 'ASCENDING');
+
+      const expectedOrder = spec.orderDirection === 'desc' ? 'DESCENDING' : 'ASCENDING';
+      const lastField = idx.fields[idx.fields.length - 1];
+      assert.equal(lastField.fieldPath, spec.orderByField);
+      assert.equal(lastField.order, expectedOrder);
+
+      if (spec.whereFields.includes('profileId')) {
+        assert.equal(idx.fields[1].fieldPath, 'profileId');
+        assert.equal(idx.fields[1].order, 'ASCENDING');
+      }
+    }
+  });
+
+  it('defaults ordered Firestore queries to disabled until indexes are explicitly flagged ready', () => {
+    assert.equal(isOrderedFirestoreQueriesEnabled({ viteEnv: {}, processEnv: {} }), false);
+    assert.equal(
+      isOrderedFirestoreQueriesEnabled({
+        viteEnv: { VITE_ENABLE_FIRESTORE_ORDERED_QUERIES: 'false' },
+        processEnv: {},
+      }),
+      false
+    );
+    assert.equal(
+      isOrderedFirestoreQueriesEnabled({
+        viteEnv: { VITE_ENABLE_FIRESTORE_ORDERED_QUERIES: 'true' },
+        processEnv: {},
+      }),
+      true
+    );
+    assert.equal(
+      isOrderedFirestoreQueriesEnabled({
+        runtimeFlag: true,
+        viteEnv: { VITE_ENABLE_FIRESTORE_ORDERED_QUERIES: 'false' },
+      }),
+      true
+    );
+    assert.equal(isOrderedFirestoreQueriesEnabled({ override: true, runtimeFlag: false }), true);
+    assert.equal(isOrderedFirestoreQueriesEnabled({ override: false, runtimeFlag: true }), false);
+  });
+
+  it('gates ordered execution and falls back seamlessly on failed-precondition index errors', async () => {
+    let orderedCalls = 0;
+    let legacyCalls = 0;
+
+    // 1. Flag disabled: must execute legacy query without calling ordered query
+    const resLegacy = await executeQueryWithIndexFallback(
+      async () => {
+        orderedCalls += 1;
+        return 'ordered';
+      },
+      async () => {
+        legacyCalls += 1;
+        return 'legacy';
+      },
+      false
+    );
+    assert.equal(resLegacy, 'legacy');
+    assert.equal(orderedCalls, 0);
+    assert.equal(legacyCalls, 1);
+
+    // 2. Flag enabled but index missing/building: must recover via legacy fallback
+    assert.equal(isFirestoreIndexError({ code: 'failed-precondition', message: 'The query requires an index.' }), true);
+    assert.equal(isFirestoreIndexError({ code: 'permission-denied', message: 'Insufficient permissions.' }), false);
+
+    const resFallback = await executeQueryWithIndexFallback(
+      async () => {
+        orderedCalls += 1;
+        throw { code: 'failed-precondition', message: 'The query requires an index.' };
+      },
+      async () => {
+        legacyCalls += 1;
+        return 'legacy_fallback';
+      },
+      true
+    );
+    assert.equal(resFallback, 'legacy_fallback');
+    assert.equal(orderedCalls, 1);
+    assert.equal(legacyCalls, 2);
+
+    // 3. Non-index permission error must propagate cleanly rather than being hidden
+    await assert.rejects(
+      executeQueryWithIndexFallback(
+        async () => {
+          throw { code: 'permission-denied', message: 'Missing or insufficient permissions.' };
+        },
+        async () => 'should_not_run',
+        true
+      ),
+      (err: any) => err?.code === 'permission-denied'
+    );
+  });
+
+  it('paginates and sorts >200 sleep logs including legacy auto-IDs without losing records or leaking across children', () => {
+    const startDay = new Date(Date.UTC(2026, 0, 1));
+    const childALogs = Array.from({ length: 215 }, (_, idx) => {
+      const d = new Date(startDay.getTime() + idx * 86400000).toISOString().slice(0, 10);
+      // Mix deterministic YYYY-MM-DD IDs and legacy auto-generated IDs
+      const isLegacy = idx % 5 === 0;
+      return {
+        id: isLegacy ? `legacy_auto_${idx}` : d,
+        userId: 'parent_1',
+        profileId: 'child_A',
+        date: d,
+        wakeTime: '06:45',
+        bedtime: '20:00',
+        napSkipped: false,
+      };
+    });
+
+    // Simulate unordered Firestore storage (shuffling records to mimic old insertion order)
+    const serverOrderedChildA = sortSleepLogsDescending(childALogs);
+    assert.equal(serverOrderedChildA[0].date, '2026-08-03');
+    assert.equal(serverOrderedChildA[214].date, '2026-01-01');
+
+    // Page 1 (90 limit + 1 probe)
+    const fetchLim = computePaginatedFetchLimit(90, true);
+    assert.equal(fetchLim, 91);
+    const page1Slice = slicePaginatedItems(serverOrderedChildA.slice(0, fetchLim), 90, true);
+    assert.equal(page1Slice.items.length, 90);
+    assert.equal(page1Slice.hasMore, true);
+
+    // Page 2
+    const page2Slice = slicePaginatedItems(serverOrderedChildA.slice(90, 90 + fetchLim), 90, true);
+    assert.equal(page2Slice.items.length, 90);
+    assert.equal(page2Slice.hasMore, true);
+
+    // Page 3 (remaining 35 logs)
+    const page3Slice = slicePaginatedItems(serverOrderedChildA.slice(180, 180 + fetchLim), 90, true);
+    assert.equal(page3Slice.items.length, 35);
+    assert.equal(page3Slice.hasMore, false);
+
+    // Simulate multi-child / cross-user contamination attempt alongside duplicate page overlap
+    const foreignLogs = [
+      {
+        id: 'foreign_child_log',
+        userId: 'parent_1',
+        profileId: 'child_B',
+        date: '2026-08-03',
+        wakeTime: '07:15',
+        bedtime: '19:45',
+        napSkipped: false,
+      },
+      {
+        id: 'foreign_user_log',
+        userId: 'parent_2',
+        profileId: 'child_A',
+        date: '2026-08-03',
+        wakeTime: '07:30',
+        bedtime: '20:30',
+        napSkipped: false,
+      },
+    ];
+
+    let merged = mergePaginatedSleepLogs([], [...page1Slice.items, ...foreignLogs], {
+      userId: 'parent_1',
+      profileId: 'child_A',
+    });
+    merged = mergePaginatedSleepLogs(merged, page2Slice.items, {
+      userId: 'parent_1',
+      profileId: 'child_A',
+    });
+    merged = mergePaginatedSleepLogs(merged, [...page3Slice.items, page1Slice.items[0]], {
+      userId: 'parent_1',
+      profileId: 'child_A',
+    });
+
+    assert.equal(merged.length, 215);
+    assert.equal(merged[0].date, '2026-08-03');
+    assert.equal(merged[214].date, '2026-01-01');
+    assert.ok(merged.some((l) => l.id === 'legacy_auto_0' && l.date === '2026-01-01'));
+    assert.ok(!merged.some((l) => l.profileId !== 'child_A' || l.userId !== 'parent_1'));
+  });
+
+  it('retains older active and legacy status-less profiles alongside 55 archived profiles without truncation', async () => {
+    const childSpec = ORDERED_QUERY_SPECS.find((s) => s.id === 'childProfiles');
+    assert.ok(childSpec);
+    assert.equal(childSpec.defaultLimit, null);
+
+    // 55 recently updated archived profiles
+    const archived55 = Array.from({ length: 55 }, (_, idx) => ({
+      id: `archived_${idx}`,
+      userId: 'parent_1',
+      toddlerName: `Archived ${idx}`,
+      status: 'archived' as const,
+      updatedAt: { toDate: () => new Date(Date.UTC(2026, 11, 19, 12, 0) - idx * 60000) },
+    }));
+    // 1 older active profile (oldest updatedAt — previously dropped by limit(50))
+    const olderActive = {
+      id: 'active_oldest',
+      userId: 'parent_1',
+      toddlerName: 'Maya',
+      status: 'active' as const,
+      updatedAt: { toDate: () => new Date(Date.UTC(2025, 0, 1)) },
+    };
+    // 1 legacy active profile without status field
+    const legacyNoStatus = {
+      id: 'legacy_active_no_status',
+      userId: 'parent_1',
+      toddlerName: 'Leo',
+      updatedAt: { toDate: () => new Date(Date.UTC(2025, 6, 1)) },
+    };
+    // 1 foreign-user active profile that must be excluded
+    const foreignUserProfile = {
+      id: 'foreign_user_child',
+      userId: 'parent_other',
+      toddlerName: 'Stranger',
+      status: 'active' as const,
+      updatedAt: { toDate: () => new Date(Date.UTC(2026, 11, 19, 23, 59)) },
+    };
+
+    const unorderedRecords = [
+      ...archived55,
+      olderActive,
+      legacyNoStatus,
+      foreignUserProfile,
+    ];
+    const orderedRecords = [...unorderedRecords].sort(
+      (a, b) => b.updatedAt.toDate().getTime() - a.updatedAt.toDate().getTime()
+    );
+
+    // 1. Ordered path (flag enabled)
+    const fromOrdered = await executeQueryWithIndexFallback(
+      async () => orderedRecords,
+      async () => unorderedRecords,
+      true
+    );
+    const sortedOrdered = sortChildProfilesForUser(fromOrdered, 'parent_1');
+
+    // 2. Unordered path (flag disabled)
+    const fromUnordered = await executeQueryWithIndexFallback(
+      async () => {
+        throw new Error('should not invoke ordered query when flag is disabled');
+      },
+      async () => unorderedRecords,
+      false
+    );
+    const sortedUnordered = sortChildProfilesForUser(fromUnordered, 'parent_1');
+
+    // 3. Fallback path (ordered fails with failed-precondition -> falls back to unbounded unordered)
+    const fromFallback = await executeQueryWithIndexFallback(
+      async () => {
+        throw { code: 'failed-precondition', message: 'The query requires an index.' };
+      },
+      async () => unorderedRecords,
+      true
+    );
+    const sortedFallback = sortChildProfilesForUser(fromFallback, 'parent_1');
+
+    for (const result of [sortedOrdered, sortedUnordered, sortedFallback]) {
+      assert.equal(result.length, 57); // 2 active + 55 archived; foreign user excluded
+      assert.equal(result[0].id, 'legacy_active_no_status');
+      assert.equal(result[0].status, 'active');
+      assert.equal(result[1].id, 'active_oldest');
+      assert.equal(result[1].status, 'active');
+      // All 55 archived profiles retained and sorted by updatedAt DESC after active profiles
+      assert.equal(result.slice(2).length, 55);
+      assert.equal(result[2].id, 'archived_0');
+      assert.equal(result[56].id, 'archived_54');
+      assert.ok(result.every((p) => p.status === 'active' || p.status === 'archived'));
+      assert.ok(!result.some((p) => p.id === 'foreign_user_child'));
+    }
+
+    // Source contract: neither query branch in fetchChildProfiles applies limit(...)
+    const serviceSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/services/sleepProfileService.ts'),
+      'utf8'
+    );
+    const fetchMatch = serviceSrc.match(
+      /export async function fetchChildProfiles[\s\S]*?\n\}/
+    );
+    assert.ok(fetchMatch, 'fetchChildProfiles must exist');
+    assert.equal(/\blimit\s*\(/.test(fetchMatch[0]), false);
+    assert.match(fetchMatch[0], /where\('userId', '==', userId\), orderBy\('updatedAt', 'desc'\)\)/);
+    assert.match(fetchMatch[0], /where\('userId', '==', userId\)\)/);
+    assert.match(fetchMatch[0], /sortChildProfilesForUser\(mapped, userId\)/);
+  });
+
+  it('preserves full profile list contracts across Dashboard, App, and ReportView consumers', () => {
+    const dashboardSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/Dashboard.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+    const reportSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/ReportView.tsx'),
+      'utf8'
+    );
+
+    // Dashboard default selection, switcher, management list, and plan-linking dropdown
+    assert.match(dashboardSrc, /fetchedProfiles\.find\(\(p\) => p\.status !== 'archived'\) \|\| fetchedProfiles\[0\]/);
+    assert.match(dashboardSrc, /profiles\.filter\(\(p\) => p\.status !== 'archived'\)/);
+    assert.match(dashboardSrc, /profiles\.map\(\(child\) =>/);
+    assert.match(dashboardSrc, /filter\(\(p\) => p\.status !== 'archived' && p\.id\)/);
+
+    // App assessment selector and ?childId= deep-link
+    assert.match(appSrc, /profiles\.filter\(\(p\) => p\.status !== 'archived' && p\.id\)/);
+    assert.match(appSrc, /if \(childIdParam && fetchedProfiles\.some\(\(p\) => p\.id === childIdParam\)\)/);
+
+    // ReportView linking dropdown
+    assert.match(reportSrc, /profiles\.filter\(\(p\) => p\.status !== 'archived' && p\.id\)/);
+  });
+});
+
+describe('Suite Y: F-03 Daily Check-In Idempotent Merge, Nap Clearing & Validation', () => {
+  it('merges parentNotes idempotently across repeated check-ins without duplicating manual text or tags', () => {
+    const manualInitial = 'Traveling in hotel crib | Settled fast';
+    const step1 = mergeCheckInParentNotes(manualInitial, {
+      bedtimeOutcome: 'Hard resistance / tears',
+      napSummary: 'varied',
+      parentNotes: 'Settled fast',
+    });
+    assert.equal(
+      step1,
+      'Traveling in hotel crib | Settled fast | Bedtime: Hard resistance / tears | Naps: varied'
+    );
+
+    // Repeat submission updating bedtime and naps should replace tags cleanly, not concatenate
+    const step2 = mergeCheckInParentNotes(step1, {
+      bedtimeOutcome: 'Smooth & calm',
+      napSummary: 'great',
+      parentNotes: 'Settled fast',
+    });
+    assert.equal(
+      step2,
+      'Traveling in hotel crib | Settled fast | Bedtime: Smooth & calm | Naps: great'
+    );
+
+    // Switching naps to skipped drops stale Naps: summary tag cleanly
+    const step3 = mergeCheckInParentNotes(step2, {
+      napSummary: 'skipped',
+    });
+    assert.equal(
+      step3,
+      'Traveling in hotel crib | Settled fast | Bedtime: Smooth & calm'
+    );
+  });
+
+  it('clears napSkipped from true to false, removes stale zeroed nap metrics, and preserves legacy clock times', () => {
+    const legacyExisting = {
+      id: 'legacyRandomDocId99',
+      userId: 'parent_1',
+      profileId: 'child_1',
+      date: '2026-12-17',
+      wakeTime: '06:45',
+      bedtime: '20:00',
+      napSkipped: true,
+      napCount: 0,
+      napDurationMinutes: 0,
+      resistedBedtime: true,
+      parentNotes: 'Existing manual log note',
+    };
+
+    // Unanswered nap question preserves napSkipped: true
+    const keepSkipped = buildMergedDailyCheckInPayload(legacyExisting, {
+      date: '2026-12-17',
+      followedRoutine: 'yes',
+      napSummary: '',
+    });
+    assert.equal(keepSkipped.payload.napSkipped, true);
+    assert.equal(keepSkipped.clearStaleNapZeroFields, false);
+
+    // Answering 'short' clears napSkipped, drops stale 0 metrics, flips resistedBedtime, and keeps clock times
+    const reverted = buildMergedDailyCheckInPayload(legacyExisting, {
+      date: '2026-12-17',
+      bedtimeOutcome: 'Smooth & calm',
+      resistedBedtime: false,
+      napSummary: 'short',
+      followedRoutine: 'mostly',
+      parentFeeling: 'hopeful',
+    });
+    assert.equal(reverted.payload.napSkipped, false);
+    assert.equal(reverted.payload.napCount, undefined);
+    assert.equal(reverted.payload.napDurationMinutes, undefined);
+    assert.equal(reverted.clearStaleNapZeroFields, true);
+    assert.equal(reverted.payload.wakeTime, '06:45');
+    assert.equal(reverted.payload.bedtime, '20:00');
+    assert.equal(reverted.payload.resistedBedtime, false);
+    assert.match(String(reverted.payload.parentNotes || ''), /^Existing manual log note \| /);
+
+    const validated = validateSleepLogInput(reverted.payload);
+    assert.equal(validated.ok, true);
+    if (validated.ok) {
+      assert.equal(validated.data.napSkipped, false);
+      assert.equal(validated.data.napCount, undefined);
+      assert.equal(validated.data.napDurationMinutes, undefined);
+
+      // Verify trends and pattern analyzer no longer count the day as a missed/skipped nap
+      const trends = aggregateSleepTrends([validated.data]);
+      assert.equal(trends.missedNapDaysCount, 0);
+      assert.equal(trends.unloggedNapDaysCount, 1);
+
+      const patterns = analyzeSleepPatterns(
+        [validated.data],
+        {
+          ageMonths: 24,
+          timezone: 'America/Los_Angeles',
+          baselineWakeTime: '06:45',
+          baselineBedtime: '20:00',
+        },
+        '2026-12-17'
+      );
+      assert.equal(patterns.last7Days.napSkippedCount, 0);
+    }
+  });
+
+  it('passes validateSleepLogInput for valid standalone check-in answers (followedRoutine, parentFeeling, resettledWith) while rejecting blank logs', () => {
+    const routineOnly = validateSleepLogInput({
+      date: '2026-12-17',
+      followedRoutine: 'mostly',
+    });
+    assert.equal(routineOnly.ok, true);
+
+    const feelingOnly = validateSleepLogInput({
+      date: '2026-12-17',
+      parentFeeling: 'calm',
+    });
+    assert.equal(feelingOnly.ok, true);
+
+    const resettledOnly = validateSleepLogInput({
+      date: '2026-12-17',
+      resettledWith: 'Verbal reassurance',
+    });
+    assert.equal(resettledOnly.ok, true);
+
+    const assistanceOnly = validateSleepLogInput({
+      date: '2026-12-17',
+      neededParentAssistance: 'no',
+    });
+    assert.equal(assistanceOnly.ok, true);
+
+    // Completely blank submission (including false booleans) must still fail validation
+    const blank = validateSleepLogInput({
+      date: '2026-12-17',
+      wakeTime: '',
+      bedtime: '',
+      napSkipped: false,
+      resistedBedtime: false,
+      wokeCrying: false,
+      requiredComfort: false,
+    });
+    assert.equal(blank.ok, false);
+  });
+
+  it('refuses arbitrary updates when duplicate logs share a date and enforces strict child/user isolation', () => {
+    const duplicate = resolveCheckInTargetLog(
+      [
+        {
+          id: 'legacy_auto_1',
+          data: { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' },
+        },
+        {
+          id: '2026-12-17',
+          data: { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' },
+        },
+      ],
+      { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' }
+    );
+    assert.equal(duplicate.status, 'error');
+    if (duplicate.status === 'error') {
+      assert.match(duplicate.error, /Multiple sleep records exist for 2026-12-17/i);
+    }
+
+    const crossChild = resolveCheckInTargetLog(
+      [
+        {
+          id: 'legacy_other_child',
+          data: { userId: 'parent_1', profileId: 'child_OTHER', date: '2026-12-17' },
+        },
+      ],
+      { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' }
+    );
+    assert.equal(crossChild.status, 'error');
+
+    const crossUser = resolveCheckInTargetLog(
+      [
+        {
+          id: 'legacy_other_user',
+          data: { userId: 'parent_OTHER', profileId: 'child_1', date: '2026-12-17' },
+        },
+      ],
+      { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' }
+    );
+    assert.equal(crossUser.status, 'error');
+
+    const uniqueLegacy = resolveCheckInTargetLog(
+      [
+        {
+          id: 'legacy_auto_unique',
+          data: { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17', wakeTime: '07:00' },
+        },
+      ],
+      { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' }
+    );
+    assert.equal(uniqueLegacy.status, 'update');
+    if (uniqueLegacy.status === 'update') {
+      assert.equal(uniqueLegacy.targetLogId, 'legacy_auto_unique');
+    }
+
+    assert.equal(
+      resolveCheckInTargetLog([], { userId: 'parent_1', profileId: 'child_1', date: '2026-12-17' })
+        .status,
+      'create'
+    );
+  });
+
+  it('preserves positive nap metrics when updating nap summary and does not trigger medical red flags on bedtime resistance terms', () => {
+    const restored = buildMergedDailyCheckInPayload(
+      {
+        id: '2026-12-17',
+        date: '2026-12-17',
+        napSkipped: false,
+        napStart: '13:00',
+        napEnd: '14:30',
+        napCount: 1,
+        napDurationMinutes: 90,
+      },
+      {
+        date: '2026-12-17',
+        napSummary: 'great',
+      }
+    );
+    assert.equal(restored.clearStaleNapZeroFields, false);
+    assert.equal(restored.payload.napSkipped, false);
+    assert.equal(restored.payload.napStart, '13:00');
+    assert.equal(restored.payload.napEnd, '14:30');
+    assert.equal(restored.payload.napCount, 1);
+    assert.equal(restored.payload.napDurationMinutes, 90);
+    assert.equal(restored.payload.parentNotes, 'Naps: great');
+
+    const redFlagCheck = screenInputForMedicalRedFlags([
+      'Mild protest / stalling and hard resistance / tears / crying at bedtime',
+    ]);
+    assert.equal(redFlagCheck.hasUrgentRedFlag, false);
+    assert.equal(redFlagCheck.hasNonUrgentMedicalConcern, false);
+    assert.equal(redFlagCheck.matchedSignals.length, 0);
+  });
+});
+
+describe('Suite Z: F-04 Sleep Log Optional Field Clearing, Date-Key Migration & Legacy Compatibility', () => {
+  const fullExistingLog = {
+    id: '2026-12-10',
+    userId: 'parent_1',
+    profileId: 'child_1',
+    date: '2026-12-10',
+    wakeTime: '06:45',
+    bedtime: '20:00',
+    fellAsleepTime: '20:20',
+    nightWakingsCount: 2,
+    nightWakingDurationMinutes: 25,
+    neededParentAssistance: 'yes' as const,
+    napCount: 1,
+    napStart: '12:30',
+    napEnd: '14:00',
+    napDurationMinutes: 90,
+    napSkipped: false,
+    fallingAsleepBehavior: 'Needed back rubs',
+    resistedBedtime: true,
+    wokeCrying: true,
+    requiredComfort: true,
+    notableChanges: 'Teething',
+    resettledWith: 'Patting',
+    parentNotes: 'Restless evening',
+    parentFeeling: 'tired' as const,
+    followedRoutine: 'mostly' as const,
+    isEstimated: true,
+  };
+
+  it('clears every supported optional numeric, enum, boolean, and string field without leaving nulls or corrupting zeros', () => {
+    // 1. validateSleepLogInput must treat explicit nulls on numeric/enum/boolean/string fields as omitted (never Number(null) -> 0)
+    const nullNumericCheck = validateSleepLogInput({
+      date: '2026-12-10',
+      wakeTime: '06:45',
+      nightWakingsCount: null,
+      nightWakingDurationMinutes: null,
+      napCount: null,
+      napDurationMinutes: null,
+      neededParentAssistance: null,
+      parentFeeling: null,
+      followedRoutine: null,
+      resistedBedtime: null,
+      wokeCrying: null,
+      requiredComfort: null,
+      isEstimated: null,
+      parentNotes: null,
+    });
+    assert.equal(nullNumericCheck.ok, true);
+    if (nullNumericCheck.ok) {
+      assert.equal(nullNumericCheck.data.nightWakingsCount, undefined);
+      assert.equal(nullNumericCheck.data.nightWakingDurationMinutes, undefined);
+      assert.equal(nullNumericCheck.data.napCount, undefined);
+      assert.equal(nullNumericCheck.data.napDurationMinutes, undefined);
+      assert.equal(nullNumericCheck.data.neededParentAssistance, undefined);
+      assert.equal(nullNumericCheck.data.parentFeeling, undefined);
+      assert.equal(nullNumericCheck.data.followedRoutine, undefined);
+      assert.equal(nullNumericCheck.data.resistedBedtime, undefined);
+    }
+
+    // 2. Clearing all optional numeric, enum, boolean, and optional text/nap fields while keeping wakeTime
+    const clearedInput = {
+      date: '2026-12-10',
+      wakeTime: '06:45',
+      bedtime: '',
+      fellAsleepTime: '',
+      nightWakingsCount: null,
+      nightWakingDurationMinutes: '',
+      neededParentAssistance: '',
+      napCount: null,
+      napStart: '',
+      napEnd: '',
+      napDurationMinutes: '',
+      napSkipped: null,
+      fallingAsleepBehavior: '',
+      resistedBedtime: null,
+      wokeCrying: null,
+      requiredComfort: null,
+      notableChanges: '',
+      resettledWith: '',
+      parentNotes: '',
+      parentFeeling: null,
+      followedRoutine: null,
+      isEstimated: null,
+    };
+
+    const planResult = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: clearedInput,
+    });
+    assert.equal(planResult.ok, true);
+    if (planResult.ok) {
+      const { plan } = planResult;
+      assert.equal(plan.mode, 'in_place');
+      assert.equal(plan.targetLogId, '2026-12-10');
+
+      for (const f of SLEEP_LOG_NUMBER_FIELDS) {
+        assert.ok(plan.fieldsToDelete.includes(f), `expected number field ${f} in fieldsToDelete`);
+        assert.equal(f in plan.setFields, false);
+      }
+      for (const f of SLEEP_LOG_ENUM_FIELDS) {
+        assert.ok(plan.fieldsToDelete.includes(f), `expected enum field ${f} in fieldsToDelete`);
+        assert.equal(f in plan.setFields, false);
+      }
+      for (const f of SLEEP_LOG_BOOLEAN_FIELDS) {
+        assert.ok(plan.fieldsToDelete.includes(f), `expected boolean field ${f} in fieldsToDelete`);
+        assert.equal(f in plan.setFields, false);
+      }
+      for (const f of SLEEP_LOG_STRING_FIELDS.filter((s) => s !== 'wakeTime')) {
+        assert.ok(plan.fieldsToDelete.includes(f), `expected string field ${f} in fieldsToDelete`);
+        assert.equal(f in plan.setFields, false);
+      }
+
+      // No null values anywhere in setFields
+      for (const val of Object.values(plan.setFields)) {
+        assert.notEqual(val, null);
+      }
+
+      // Verify analytics treats cleared optional fields as unlogged, not 0 / skipped
+      const trends = aggregateSleepTrends([plan.validatedEntry], { ageMonths: 24 });
+      assert.equal(trends.avgNightWakings, 0);
+      assert.equal(trends.missedNapDaysCount, 0);
+      assert.equal(trends.unloggedNapDaysCount, 1);
+      const patterns = analyzeSleepPatterns(
+        [plan.validatedEntry],
+        {
+          ageMonths: 24,
+          timezone: 'America/Los_Angeles',
+          baselineWakeTime: '06:45',
+          baselineBedtime: '20:00',
+        },
+        '2026-12-10'
+      );
+      assert.equal(patterns.last7Days.nightWakingCountRecords, 0);
+      assert.equal(patterns.last7Days.napMissingCount, 1);
+      assert.equal(patterns.last7Days.qualitativeSummary.resistedBedtimeCount, 0);
+      assert.equal(patterns.last7Days.routineAdherence.unreported, 1);
+    }
+  });
+
+  it('distinguishes omitted fields (preserved) from explicitly cleared fields (deleted) and rejects clearing all observations', () => {
+    const partialUpdate = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: {
+        date: '2026-12-10',
+        // Explicitly clear nightWakingsCount & parentFeeling; omit everything else
+        nightWakingsCount: null,
+        parentFeeling: null,
+      },
+    });
+    assert.equal(partialUpdate.ok, true);
+    if (partialUpdate.ok) {
+      const { plan } = partialUpdate;
+      assert.deepEqual(plan.fieldsToDelete.sort(), ['nightWakingsCount', 'parentFeeling']);
+      // Omitted existing fields remain untouched in setFields & preserved in validatedEntry
+      assert.equal(plan.validatedEntry.wakeTime, '06:45');
+      assert.equal(plan.validatedEntry.bedtime, '20:00');
+      assert.equal(plan.validatedEntry.napStart, '12:30');
+      assert.equal(plan.validatedEntry.napEnd, '14:00');
+      assert.equal(plan.validatedEntry.napDurationMinutes, 90);
+      assert.equal(plan.validatedEntry.followedRoutine, 'mostly');
+      assert.equal(plan.validatedEntry.resistedBedtime, true);
+      assert.equal('wakeTime' in plan.setFields, false);
+      assert.equal('followedRoutine' in plan.setFields, false);
+    }
+
+    // Rejects clearing every single observation into an empty invalid record
+    const allCleared = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: {
+        date: '2026-12-10',
+        wakeTime: '',
+        bedtime: '',
+        fellAsleepTime: '',
+        nightWakingsCount: null,
+        nightWakingDurationMinutes: null,
+        neededParentAssistance: null,
+        napCount: null,
+        napStart: '',
+        napEnd: '',
+        napDurationMinutes: null,
+        napSkipped: false,
+        fallingAsleepBehavior: '',
+        resistedBedtime: false,
+        wokeCrying: false,
+        requiredComfort: false,
+        notableChanges: '',
+        resettledWith: '',
+        parentNotes: '',
+        parentFeeling: null,
+        followedRoutine: null,
+        isEstimated: false,
+      },
+    });
+    assert.equal(allCleared.ok, false);
+
+    // Rejects half-clearing napEnd while keeping napStart
+    const halfClearedNap = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: {
+        date: '2026-12-10',
+        napEnd: null,
+      },
+    });
+    assert.equal(halfClearedNap.ok, false);
+  });
+
+  it('atomically migrates date-keyed doc IDs on date change while preserving legacy auto-IDs in place and keeping daily check-in lookup aligned', () => {
+    assert.equal(isDateKeyedSleepLogId('2026-12-10'), true);
+    assert.equal(isDateKeyedSleepLogId('legacy_auto_9f2a'), false);
+
+    // 1. Deterministic date-keyed document edited to an unused date -> migrate_date_key
+    const migratedPlanRes = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: {
+        date: '2026-12-11',
+        nightWakingsCount: null, // explicitly cleared during date move
+        // other fields omitted -> preserved!
+      },
+    });
+    assert.equal(migratedPlanRes.ok, true);
+    if (migratedPlanRes.ok) {
+      const { plan } = migratedPlanRes;
+      assert.equal(plan.mode, 'migrate_date_key');
+      assert.equal(plan.sourceLogId, '2026-12-10');
+      assert.equal(plan.targetLogId, '2026-12-11');
+      assert.equal(plan.migratedDocument.date, '2026-12-11');
+      assert.equal(plan.migratedDocument.userId, 'parent_1');
+      assert.equal(plan.migratedDocument.profileId, 'child_1');
+      assert.equal('nightWakingsCount' in plan.migratedDocument, false);
+      assert.equal(plan.migratedDocument.wakeTime, '06:45');
+      assert.equal(plan.migratedDocument.followedRoutine, 'mostly');
+      assert.equal(plan.migratedDocument.resistedBedtime, true);
+
+      // Daily check-in on new date finds migrated record and preserves clock times
+      const resolvedNewDate = resolveCheckInTargetLog(
+        [{ id: plan.targetLogId, data: plan.migratedDocument }],
+        { userId: 'parent_1', profileId: 'child_1', date: '2026-12-11' }
+      );
+      assert.equal(resolvedNewDate.status, 'update');
+      if (resolvedNewDate.status === 'update') {
+        assert.equal(resolvedNewDate.targetLogId, '2026-12-11');
+      }
+
+      // Old date is cleanly vacated for a new daily check-in or addSleepLog
+      const resolvedOldDate = resolveCheckInTargetLog([], {
+        userId: 'parent_1',
+        profileId: 'child_1',
+        date: '2026-12-10',
+      });
+      assert.equal(resolvedOldDate.status, 'create');
+
+      // Paginated state update removes sourceLogId ghost and inserts targetLogId cleanly
+      const updatedPaginated = mergePaginatedSleepLogs(
+        [fullExistingLog, { id: '2026-12-09', userId: 'parent_1', profileId: 'child_1', date: '2026-12-09', wakeTime: '07:00' }].filter(
+          (item) => item.id !== plan.sourceLogId
+        ),
+        [{ id: plan.targetLogId, ...plan.validatedEntry }],
+        { userId: 'parent_1', profileId: 'child_1' }
+      );
+      assert.deepEqual(
+        updatedPaginated.map((l) => l.id),
+        ['2026-12-11', '2026-12-09']
+      );
+    }
+
+    // 2. Legacy auto-ID document edited to a new date -> keeps document ID in place
+    const legacyExisting = {
+      ...fullExistingLog,
+      id: 'legacy_auto_9f2a',
+    };
+    const legacyDateMove = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_1',
+      logId: 'legacy_auto_9f2a',
+      existing: legacyExisting,
+      rawInput: {
+        date: '2026-12-12',
+        parentFeeling: null,
+      },
+    });
+    assert.equal(legacyDateMove.ok, true);
+    if (legacyDateMove.ok) {
+      assert.equal(legacyDateMove.plan.mode, 'in_place');
+      assert.equal(legacyDateMove.plan.sourceLogId, 'legacy_auto_9f2a');
+      assert.equal(legacyDateMove.plan.targetLogId, 'legacy_auto_9f2a');
+      assert.equal(legacyDateMove.plan.setFields.date, '2026-12-12');
+      assert.deepEqual(legacyDateMove.plan.fieldsToDelete, ['parentFeeling']);
+
+      // Daily check-in for new date finds legacy auto-ID in place
+      const checkInOnLegacyNewDate = resolveCheckInTargetLog(
+        [
+          {
+            id: 'legacy_auto_9f2a',
+            data: {
+              ...legacyExisting,
+              date: '2026-12-12',
+            },
+          },
+        ],
+        { userId: 'parent_1', profileId: 'child_1', date: '2026-12-12' }
+      );
+      assert.equal(checkInOnLegacyNewDate.status, 'update');
+      if (checkInOnLegacyNewDate.status === 'update') {
+        assert.equal(checkInOnLegacyNewDate.targetLogId, 'legacy_auto_9f2a');
+      }
+    }
+  });
+
+  it('enforces child-profile and user isolation, duplicate-date service guards, and Dashboard edit clearing behavior', () => {
+    // Ownership rejection
+    const crossUser = buildSleepLogUpdatePlan({
+      userId: 'parent_other',
+      profileId: 'child_1',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: { date: '2026-12-10', wakeTime: '07:00' },
+    });
+    assert.equal(crossUser.ok, false);
+
+    const crossChild = buildSleepLogUpdatePlan({
+      userId: 'parent_1',
+      profileId: 'child_other',
+      logId: '2026-12-10',
+      existing: fullExistingLog,
+      rawInput: { date: '2026-12-10', wakeTime: '07:00' },
+    });
+    assert.equal(crossChild.ok, false);
+
+    // Service contract check: duplicate-date collision & batch migration present in sleepProfileService
+    const serviceSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/services/sleepProfileService.ts'),
+      'utf8'
+    );
+    assert.match(serviceSrc, /dupSnap\.docs\.find\(\(d\) => d\.id !== logId\)/);
+    assert.match(serviceSrc, /Another sleep record for .* already exists/);
+    assert.match(serviceSrc, /plan\.mode === 'migrate_date_key'/);
+    assert.match(serviceSrc, /writeBatch\(db\)/);
+    assert.match(serviceSrc, /deleteField\(\)/);
+
+    // Dashboard sends explicit nulls for cleared numeric/enum fields on edit and handles removedLogId
+    const dashboardSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/Dashboard.tsx'),
+      'utf8'
+    );
+    assert.match(dashboardSrc, /const emptyPlaceholder = editingLogId \? null : undefined/);
+    assert.match(dashboardSrc, /removedLogId: wasEditingId && savedId !== wasEditingId/);
+  });
+});
+
+describe('AA. F-07 Timezone Consistency & Analytics Date-Window Alignment', () => {
+  const baseProfile = {
+    id: 'child_f07',
+    userId: 'parent_f07',
+    toddlerName: 'Mila',
+    ageMonths: 24,
+    gender: 'girl' as const,
+    timezone: 'America/Los_Angeles',
+    baselineWakeTime: '07:00',
+    baselineBedtime: '20:00',
+  };
+
+  it('1. resolves UTC-midnight boundary (2026-12-19T04:30:00Z) accurately across timezones', () => {
+    const instant = new Date('2026-12-19T04:30:00Z');
+    assert.equal(formatTimestampDate(instant, 'America/Los_Angeles'), '2026-12-18');
+    assert.equal(formatTimestampDate(instant, 'UTC'), '2026-12-19');
+    assert.equal(formatTimestampDate(instant, 'Asia/Singapore'), '2026-12-19');
+  });
+
+  it('2. excludes stale logs from 20 days ago when anchored to today', () => {
+    const today = getTodayDateString('UTC');
+    const staleDate = shiftDateString(today, -20);
+    const staleLogs = [
+      {
+        date: staleDate,
+        wakeTime: '07:00',
+        bedtime: '20:00',
+        nightWakingsCount: 2,
+      },
+    ];
+
+    assert.equal(filterSleepLogsByRange(staleLogs, '7d', undefined, undefined, today).length, 0);
+    assert.equal(filterSleepLogsByRange(staleLogs, '14d', undefined, undefined, today).length, 0);
+    assert.equal(filterSleepLogsByRange(staleLogs, '30d', undefined, undefined, today).length, 1);
+
+    // Optional fallback preserved for callers that omit referenceDateStr
+    assert.equal(filterSleepLogsByRange(staleLogs, '7d').length, 1);
+
+    // SleepTrendsPanel explicitly anchors filterSleepLogsByRange to getTodayDateString(profile.timezone)
+    const trendsSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/SleepTrendsPanel.tsx'),
+      'utf8'
+    );
+    assert.match(trendsSrc, /getTodayDateString\(profile\.timezone\)/);
+    assert.match(trendsSrc, /filterSleepLogsByRange\(logs,\s*rangeFilter,\s*customStart,\s*customEnd,\s*todayInProfileTz\)/);
+  });
+
+  it('3. prevents a future-dated typo log (+10 days) from displacing genuine recent logs', () => {
+    const tz = 'America/Los_Angeles';
+    const today = getTodayDateString(tz);
+    const futureTypoDate = shiftDateString(today, 10);
+    const recentLogs = Array.from({ length: 7 }, (_, i) => ({
+      date: shiftDateString(today, -(6 - i)),
+      wakeTime: '07:00',
+      bedtime: '20:30',
+      nightWakingsCount: 1,
+    }));
+    const withFutureTypo = [
+      ...recentLogs,
+      {
+        date: futureTypoDate,
+        wakeTime: '09:00',
+        bedtime: '23:30',
+        nightWakingsCount: 5,
+      },
+    ];
+
+    const report = analyzeSleepPatterns(withFutureTypo, { ...baseProfile, timezone: tz });
+    assert.equal(report.anchorDate, today);
+    assert.equal(report.last7Days.recordsAnalysed, 7);
+    assert.equal(report.last7Days.averageBedtime, '20:30');
+    assert.equal(report.last7Days.averageNightWakings, 1);
+  });
+
+  it('4. preserves explicit anchorDateOverride for deterministic callers', () => {
+    const logs = [
+      { date: '2026-10-01', wakeTime: '07:00', bedtime: '20:00', nightWakingsCount: 1 },
+      { date: '2026-10-05', wakeTime: '07:10', bedtime: '20:10', nightWakingsCount: 2 },
+      { date: '2026-10-12', wakeTime: '07:30', bedtime: '21:00', nightWakingsCount: 3 },
+    ];
+    const report = analyzeSleepPatterns(logs, { ...baseProfile, timezone: 'UTC' }, '2026-10-06');
+    assert.equal(report.anchorDate, '2026-10-06');
+    assert.equal(report.last7Days.windowStart, '2026-09-30');
+    assert.equal(report.last7Days.windowEnd, '2026-10-06');
+    assert.equal(report.last7Days.recordsAnalysed, 2);
+  });
+
+  it('5. retains the 30-day olderLogsSummary scope across multiple months with matching date range, count, and averages', () => {
+    // 55 records spanning multiple months:
+    // - 11 earlier records in Aug 2026 (>30 days before olderAnchor, severe disruption)
+    // - 30 older records in Sep 20 – Oct 19 2026 (exact 30-day older slice, bedtime 20:15, 1 waking)
+    // - 14 recent detailed records in Oct 20 – Nov 2 2026
+    const augustLogs = Array.from({ length: 11 }, (_, idx) => ({
+      date: shiftDateString('2026-08-01', idx * 2), // 2026-08-01 .. 2026-08-21
+      profileId: baseProfile.id,
+      wakeTime: '08:30',
+      bedtime: '23:00',
+      nightWakingsCount: 5,
+      napSkipped: true,
+    }));
+    const older30Logs = Array.from({ length: 30 }, (_, idx) => ({
+      date: shiftDateString('2026-09-20', idx), // 2026-09-20 .. 2026-10-19
+      profileId: baseProfile.id,
+      wakeTime: '07:00',
+      bedtime: '20:15',
+      nightWakingsCount: 1,
+      napStart: '12:30',
+      napEnd: '14:00',
+    }));
+    const recent14Logs = Array.from({ length: 14 }, (_, idx) => ({
+      date: shiftDateString('2026-10-20', idx), // 2026-10-20 .. 2026-11-02
+      profileId: baseProfile.id,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      nightWakingsCount: 0,
+      napStart: '12:30',
+      napEnd: '14:00',
+    }));
+
+    const res = buildChildSleepContext({
+      profile: { ...baseProfile, timezone: 'UTC' },
+      logs: [...augustLogs, ...older30Logs, ...recent14Logs],
+      recommendations: [],
+    });
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.match(res.context.olderLogsSummary, /30-day slice 2026-09-20 to 2026-10-19/);
+      assert.match(res.context.olderLogsSummary, /30 deduplicated record\(s\)/);
+      assert.match(res.context.olderLogsSummary, /11 earlier record\(s\) outside this 30-day slice omitted/);
+      assert.match(res.context.olderLogsSummary, /avg bed 20:15/);
+      assert.match(res.context.olderLogsSummary, /avg wake 07:00/);
+      assert.match(res.context.olderLogsSummary, /avg wakings 1\/night/);
+      assert.match(res.context.olderLogsSummary, /nap days=30, skipped=0/);
+      // Ensure August records neither appear in the range/count nor skew averages
+      assert.equal(res.context.olderLogsSummary.includes('2026-08-01'), false);
+      assert.equal(res.context.olderLogsSummary.includes('41 deduplicated'), false);
+    }
+  });
+
+  it('6. formats timestamps safely for LA, Tokyo, UTC, plain calendar dates, and invalid timezones', () => {
+    const tsObj = { toDate: () => new Date('2026-12-19T18:30:00Z') };
+    assert.equal(formatTimestampDate(tsObj, 'America/Los_Angeles'), '2026-12-19');
+    assert.equal(formatTimestampDate(tsObj, 'Asia/Tokyo'), '2026-12-20');
+    assert.equal(formatTimestampDate(tsObj, 'UTC'), '2026-12-19');
+    assert.equal(formatTimestampDate('2026-12-05', 'America/Los_Angeles'), '2026-12-05');
+    assert.equal(formatTimestampDate('2026-12-05', 'Invalid/Zone_Name'), '2026-12-05');
+    // Invalid timezone falls back to UTC ISO date without throwing
+    assert.equal(formatTimestampDate(new Date('2026-12-19T04:30:00Z'), 'Invalid/Zone_Name'), '2026-12-19');
+    assert.equal(formatTimestampDate(null, 'UTC'), null);
+  });
+
+  it('7. computes DOB month anniversaries and toddler-range boundaries in the child timezone', () => {
+    const boundaryInstant = new Date('2026-12-19T04:30:00Z');
+    // DOB 2025-12-19: still 11 months in LA (2026-12-18), 12 months in UTC & Singapore (2026-12-19)
+    const laInfant = calculateAgeMonthsFromDob('2025-12-19', boundaryInstant, 'America/Los_Angeles');
+    const utcToddler = calculateAgeMonthsFromDob('2025-12-19', boundaryInstant, 'UTC');
+    const sgToddler = calculateAgeMonthsFromDob('2025-12-19', boundaryInstant, 'Asia/Singapore');
+    assert.equal(laInfant?.ageMonths, 11);
+    assert.equal(laInfant?.inToddlerRange, false);
+    assert.equal(utcToddler?.ageMonths, 12);
+    assert.equal(utcToddler?.inToddlerRange, true);
+    assert.equal(sgToddler?.ageMonths, 12);
+    assert.equal(sgToddler?.inToddlerRange, true);
+
+    // Calendar date string reference also avoids off-by-one shifts
+    const exactAnniversary = calculateAgeMonthsFromDob('2024-12-19', '2026-12-19');
+    const dayBefore = calculateAgeMonthsFromDob('2024-12-19', '2026-12-18');
+    assert.equal(exactAnniversary?.ageMonths, 24);
+    assert.equal(dayBefore?.ageMonths, 23);
+
+    // Invalid timezone falls back cleanly to UTC without crashing
+    const fallbackInvalidTz = calculateAgeMonthsFromDob('2025-12-19', boundaryInstant, 'Not/A_TZ');
+    assert.equal(fallbackInvalidTz?.ageMonths, 12);
+  });
+
+  it('8. maintains consistent calendar-window semantics across Trends, Review, and Adaptive Check-In', () => {
+    const anchor = '2026-12-19';
+    const logs = Array.from({ length: 21 }, (_, idx) => ({
+      date: shiftDateString(anchor, -idx),
+      wakeTime: idx < 14 ? '07:00' : '08:30',
+      bedtime: idx < 14 ? '20:00' : '22:30',
+      nightWakingsCount: idx < 14 ? 1 : 4,
+      napStart: '13:00',
+      napEnd: '14:30',
+    }));
+
+    const trendsWindow = filterSleepLogsByRange(logs, '14d', undefined, undefined, anchor);
+    const trendsAgg = aggregateSleepTrends(trendsWindow);
+    const reviewPatterns = analyzeSleepPatterns(logs, { ...baseProfile, timezone: 'UTC' }, anchor);
+    const checkIn = computeAdaptiveCheckInMetrics(logs, { ...baseProfile, timezone: 'UTC' }, anchor);
+
+    assert.equal(trendsWindow.length, 14);
+    assert.equal(trendsAgg.logsAnalyzed, reviewPatterns.last14Days.recordsAnalysed);
+    assert.equal(checkIn.trends.logsAnalyzed, checkIn.patterns.last14Days.recordsAnalysed);
+    assert.equal(checkIn.trends.avgBedtime, reviewPatterns.last14Days.averageBedtime);
+    assert.equal(checkIn.trends.avgWakeTime, reviewPatterns.last14Days.averageWakeTime);
+    assert.equal(checkIn.trends.avgNightWakings, reviewPatterns.last14Days.averageNightWakings);
+    assert.equal(checkIn.patterns.last14Days.windowStart, shiftDateString(anchor, -13));
+    assert.equal(checkIn.patterns.last14Days.windowEnd, anchor);
+  });
+
+  it('9. ensures 14 sparse entries spanning 45 days do not inflate Adaptive Check-In 14-day averages', () => {
+    const anchor = '2026-12-19';
+    // 14 entries: 4 recent (inside 14-day window) with calm sleep, 10 older (spanning back 45 days) with severe sleep disruption
+    const sparse45 = [
+      ...Array.from({ length: 4 }, (_, i) => ({
+        date: shiftDateString(anchor, -(i * 3)), // 0, -3, -6, -9
+        wakeTime: '07:00',
+        bedtime: '20:00',
+        nightWakingsCount: 0,
+        napStart: '13:00',
+        napEnd: '14:30',
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        date: shiftDateString(anchor, -(17 + i * 3)), // -17 .. -44
+        wakeTime: '08:45',
+        bedtime: '23:00',
+        nightWakingsCount: 4,
+        napSkipped: true,
+      })),
+    ];
+
+    const checkIn = computeAdaptiveCheckInMetrics(sparse45, { ...baseProfile, timezone: 'UTC' }, anchor);
+    assert.equal(checkIn.window14Logs.length, 4);
+    assert.equal(checkIn.trends.logsAnalyzed, 4);
+    assert.equal(checkIn.patterns.last14Days.recordsAnalysed, 4);
+    assert.equal(checkIn.trends.avgBedtime, '20:00');
+    assert.equal(checkIn.trends.avgNightWakings, 0);
+    assert.equal(checkIn.trends.missedNapDaysCount, 0);
+    assert.equal(checkIn.patterns.last14Days.napRecordedCount, 4);
+  });
+
+  it('10. preserves intentional recent-entry safety scanning scope in /api/adaptiveCheckIn and /api/adaptiveReview', () => {
+    const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+    // Updated for F-06 Phase A: server.ts routes both endpoints through the shared medical safety gate.
+    assert.match(serverSrc, /evaluateMedicalSafetyGate\(\s*buildAdaptiveCheckInSafetyInput\(/);
+    assert.match(serverSrc, /computeAdaptiveCheckInMetrics\(logs, profile\)/);
+    assert.match(serverSrc, /up to 14 most recent submitted entries; may include entries older than the 14-day calendar window/);
+
+    // sleepContextService.ts evaluates all isolated raw logs (beyond the 14 sent detailed to Gemini) via the shared gate.
+    const contextSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/services/sleepContextService.ts'),
+      'utf8'
+    );
+    assert.match(contextSrc, /buildAdaptiveReviewSafetyInput\(/);
+    assert.match(contextSrc, /evaluateMedicalSafetyGate\(/);
+    assert.equal(contextSrc.includes('...olderLogs.flatMap'), false);
+
+    // UI review/recommendation dates must avoid UTC toISOString().slice(0, 10)
+    const recSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/RecommendationsPanel.tsx'), 'utf8');
+    const revSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SleepProgressReviewPanel.tsx'), 'utf8');
+    const dashSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/Dashboard.tsx'), 'utf8');
+    const revSvcSrc = fs.readFileSync(path.join(process.cwd(), 'src/services/adaptiveReviewService.ts'), 'utf8');
+
+    assert.equal(recSrc.includes('toISOString().slice(0, 10)'), false);
+    assert.equal(revSrc.includes('toISOString().slice(0, 10)'), false);
+    assert.equal(revSrc.includes('toLocaleDateString()'), false);
+    assert.equal(dashSrc.includes('toISOString().slice(0, 10)'), false);
+    assert.equal(revSvcSrc.includes('toISOString().slice(0, 10)'), false);
+    assert.match(dashSrc, /timezone=\{activeProfile\.timezone\}/);
+    assert.match(revSrc, /profileTimezone:\s*targetProfile\.timezone/);
+  });
+
+  it('11. handles US and EU DST spring-forward and fall-back transitions without breaking inclusive windows', () => {
+    // US Spring forward: 2026-03-08 (23-hour day in America/Los_Angeles)
+    assert.equal(shiftDateString('2026-03-07', 1), '2026-03-08');
+    assert.equal(shiftDateString('2026-03-08', 1), '2026-03-09');
+    assert.equal(shiftDateString('2026-03-10', -6), '2026-03-04');
+
+    // US Fall back: 2026-11-01 (25-hour day in America/Los_Angeles)
+    assert.equal(shiftDateString('2026-10-31', 1), '2026-11-01');
+    assert.equal(shiftDateString('2026-11-01', 1), '2026-11-02');
+    const fallBackLogs = Array.from({ length: 10 }, (_, idx) => ({
+      date: shiftDateString('2026-11-05', -idx),
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      nightWakingsCount: 1,
+    }));
+    const fall7 = filterSleepLogsByRange(fallBackLogs, '7d', undefined, undefined, '2026-11-05');
+    assert.equal(fall7.length, 7);
+    assert.equal(fall7[0].date, '2026-10-30');
+    assert.equal(fall7[6].date, '2026-11-05');
+
+    // EU Fall back: 2026-10-25 (Europe/London)
+    const euPatterns = analyzeSleepPatterns(fallBackLogs, { ...baseProfile, timezone: 'Europe/London' }, '2026-11-05');
+    assert.equal(euPatterns.last7Days.windowStart, '2026-10-30');
+    assert.equal(euPatterns.last7Days.windowEnd, '2026-11-05');
+    assert.equal(euPatterns.last7Days.recordsAnalysed, 7);
+  });
+});
+
+describe('F-06 Phase A: Shared Medical Safety Gate', () => {
+  const fixedOpts = {
+    referenceDate: '2026-12-19',
+    timezone: 'America/Los_Angeles',
+    evaluatedAtIso: '2026-12-19T17:00:00.000Z',
+  };
+
+  it('1. medicalSafetyGate.ts is pure, deterministic, and free of forbidden dependencies', () => {
+    const gateSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/utils/medicalSafetyGate.ts'),
+      'utf8'
+    );
+    const importMatches = Array.from(gateSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)).map((m) => m[1]);
+    assert.deepEqual(importMatches.sort(), ['./adaptiveSafety.ts', './sleepValidation.ts']);
+    const codeOnly = gateSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    assert.equal(/\bnew Date\s*\(|\bDate\.now\s*\(|\bprocess\.env\b|\bfirebase\b|\bexpress\b|\bwindow\b|\blocalStorage\b/.test(codeOnly), false);
+
+    const input: MedicalSafetyGateInput = {
+      profileId: 'child-1',
+      toddlerName: 'Milo',
+      entries: [
+        { sourceType: 'sleep_log', sourceId: 'l1', field: 'parentNotes', observedDate: '2026-11-01', text: 'Mild fever overnight' },
+      ],
+      priorEscalations: [],
+      coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+    };
+    const r1 = evaluateMedicalSafetyGate(input, fixedOpts);
+    const r2 = evaluateMedicalSafetyGate(input, fixedOpts);
+    assert.deepEqual(r1, r2);
+    assert.equal(r1.detectedAt, fixedOpts.evaluatedAtIso);
+    assert.equal(r1.coverageSummary.serverVerifiedFullHistory, false);
+  });
+
+  it('2. separates symptom cessation from clinician clearance and reactivates on later/undated recurrence', () => {
+    const stoppedOnly = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'sleep_log', sourceId: 'l1', field: 'parentNotes', observedDate: '2026-11-10', text: 'Had breathing pauses during sleep.' },
+          { sourceType: 'sleep_log', sourceId: 'l2', field: 'parentNotes', observedDate: '2026-12-10', text: 'The breathing pauses stopped last week.' },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 2, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(stoppedOnly.hasUrgentRedFlag, true);
+    assert.equal(stoppedOnly.recommendedAction, 'block_and_escalate');
+    assert.equal(stoppedOnly.reportedStoppedWithoutClearanceFlags.length, 1);
+    assert.equal(stoppedOnly.reportedResolvedFlags.length, 0);
+
+    const cleared = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'sleep_log', sourceId: 'l1', field: 'parentNotes', observedDate: '2026-11-10', text: 'Had breathing pauses during sleep.' },
+          {
+            sourceType: 'sleep_log',
+            sourceId: 'l2',
+            field: 'parentNotes',
+            observedDate: '2026-12-10',
+            text: 'Pediatrician assessed the breathing pauses and cleared him for normal sleep routines.',
+          },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 2, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(cleared.hasUrgentRedFlag, false);
+    assert.equal(cleared.recommendedAction, 'proceed_normal');
+    assert.equal(cleared.reportedResolvedFlags.length, 1);
+    assert.equal(cleared.reportedResolvedFlags[0].status, 'reported_cleared_unverified');
+    assert.equal(cleared.reportedResolvedFlags[0].parentReportedResolution?.clinicianAssessmentReported, true);
+    assert.equal(cleared.reportedResolvedFlags[0].parentReportedResolution?.clinicianClearanceReported, true);
+
+    const recurred = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'sleep_log', sourceId: 'l1', field: 'parentNotes', observedDate: '2026-11-10', text: 'Had breathing pauses.' },
+          {
+            sourceType: 'sleep_log',
+            sourceId: 'l2',
+            field: 'parentNotes',
+            observedDate: '2026-12-01',
+            text: 'Pediatrician evaluated the breathing pauses and cleared her.',
+          },
+          { sourceType: 'sleep_log', sourceId: 'l3', field: 'parentNotes', observedDate: '2026-12-15', text: 'Breathing pauses returned again.' },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 3, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(recurred.hasUrgentRedFlag, true);
+    assert.equal(recurred.unresolvedFlags[0].status, 'reactivated');
+    assert.equal(recurred.unresolvedFlags[0].recurredAfterResolution, true);
+
+    const undatedActive = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'initial_assessment', sourceId: 'a1', field: 'problem', text: 'Breathing pauses during naps.' },
+          {
+            sourceType: 'sleep_log',
+            sourceId: 'l2',
+            field: 'parentNotes',
+            observedDate: '2026-12-10',
+            text: 'Pediatrician assessed the breathing pauses and cleared him.',
+          },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(undatedActive.hasUrgentRedFlag, true);
+  });
+
+  it('3. handles unattributed prior escalations safely while skipping completed/superseded recommendations', () => {
+    const activeUnattributed = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [],
+        priorEscalations: [
+          {
+            sourceType: 'previous_review',
+            sourceId: 'rev-latest',
+            observedDate: '2026-12-10',
+            coachOrAction: 'escalate',
+            isLatestReview: true,
+            detailTexts: ['Follow up promptly with your pediatrician.'],
+          },
+        ],
+        coverage: { rawLogsScreenedCount: 0, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(activeUnattributed.hasUrgentRedFlag, true);
+    assert.equal(activeUnattributed.unattributedEscalation, true);
+    assert.equal(activeUnattributed.unresolvedFlags[0].signalKey, UNATTRIBUTED_ESCALATION_SIGNAL_KEY);
+    assert.match(activeUnattributed.deterministicNoticeMarkdown || '', /no specific symptom details were attached/i);
+
+    const supersededOnly = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [],
+        priorEscalations: [
+          {
+            sourceType: 'previous_review',
+            sourceId: 'rev-old',
+            observedDate: '2026-09-01',
+            coachOrAction: 'escalate',
+            isLatestReview: false,
+            detailTexts: ['Earlier precaution.'],
+          },
+          {
+            sourceType: 'recommendation',
+            sourceId: 'rec-done',
+            coachOrAction: 'escalate',
+            status: 'completed',
+            detailTexts: ['Older checkup step'],
+          },
+          {
+            sourceType: 'recommendation',
+            sourceId: 'rec-sup',
+            coachOrAction: 'escalate',
+            status: 'superseded',
+            detailTexts: ['Replaced step'],
+          },
+        ],
+        coverage: { rawLogsScreenedCount: 0, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(supersededOnly.hasUrgentRedFlag, false);
+    assert.equal(supersededOnly.unattributedEscalation, false);
+    assert.equal(supersededOnly.recommendedAction, 'proceed_normal');
+  });
+
+  it('4. treats historicalSafetyDigest as untrusted add-only evidence and flags excerpt mismatches without fabricating symptoms', () => {
+    const rejectedStatus = validateHistoricalSafetyDigest([
+      {
+        sourceType: 'sleep_log',
+        field: 'parentNotes',
+        observedDate: '2026-10-01',
+        signalKey: 'urgent_breathing_pauses',
+        severity: 'urgent_medical',
+        excerpt: 'breathing pauses',
+        status: 'resolved',
+      },
+    ]);
+    assert.equal(rejectedStatus.ok, false);
+
+    const validDigest = validateHistoricalSafetyDigest([
+      {
+        sourceType: 'sleep_log',
+        sourceId: 'old-log-1',
+        field: 'parentNotes',
+        observedDate: '2026-09-10',
+        signalKey: 'urgent_breathing_pauses',
+        severity: 'urgent_medical',
+        excerpt: 'Noticed breathing pauses briefly',
+      },
+      {
+        sourceType: 'sleep_log',
+        sourceId: 'old-log-2',
+        field: 'parentNotes',
+        observedDate: '2026-09-12',
+        signalKey: 'urgent_seizure',
+        severity: 'urgent_medical',
+        excerpt: 'Slept peacefully with teddy bear',
+      },
+    ]);
+    assert.equal(validDigest.ok, true);
+    if (!validDigest.ok) return;
+
+    const evaluated = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [],
+        priorEscalations: [],
+        historicalSafetyDigest: validDigest.data,
+        coverage: {
+          rawLogsScreenedCount: 14,
+          clientDigestLogsScannedCount: 90,
+          oldestScannedDate: '2026-09-01',
+          hasMoreUnfetchedLogs: true,
+        },
+      },
+      fixedOpts
+    );
+    assert.equal(evaluated.hasUrgentRedFlag, true);
+    assert.equal(evaluated.unresolvedFlags.some((f) => f.signalKey === 'urgent_breathing_pauses'), true);
+    assert.equal(evaluated.unresolvedFlags.some((f) => f.signalKey === 'urgent_seizure'), false);
+    assert.equal(evaluated.coverageSummary.serverVerifiedFullHistory, false);
+    assert.equal(evaluated.missingInformation.some((m) => m.includes('provenance limitation')), true);
+    assert.equal(evaluated.missingInformation.some((m) => m.includes('additional unfetched Firestore history')), true);
+    assert.equal(
+      evaluated.unresolvedFlags.find((f) => f.signalKey === 'urgent_breathing_pauses')?.sourceReferences[0].evidenceTrust,
+      'client_reported_digest_unverified'
+    );
+
+    const oversized = Array.from({ length: MAX_HISTORICAL_DIGEST_ENTRIES + 1 }, (_, i) => ({
+      date: shiftDateString('2026-09-01', i),
+      parentNotes: 'Loud snoring nightly',
+    }));
+    const built = buildHistoricalSafetyDigest(oversized, { hasMoreUnfetchedLogs: false });
+    assert.equal(built.digest.length, MAX_HISTORICAL_DIGEST_ENTRIES);
+    assert.equal(built.coverage.digestTruncated, true);
+  });
+
+  it('5. classifies negation, mixed clauses, generic unbound resolution, and ambiguity accurately', () => {
+    const apneaRule = MEDICAL_SIGNAL_RULE_MAP.get('urgent_breathing_pauses')!;
+    const feverRule = MEDICAL_SIGNAL_RULE_MAP.get('consult_pain_fever_dehydration')!;
+
+    assert.equal(classifyClauseMatchesForRule('No breathing pauses observed', apneaRule)[0].classification, 'negated');
+    assert.equal(classifyClauseMatchesForRule('No fever, no ear infection', feverRule).every((o) => o.classification === 'negated'), true);
+    assert.equal(classifyClauseMatchesForRule('Had breathing pauses previously, stopped yesterday', apneaRule)[0].classification, 'symptom_reported_stopped_unverified');
+    assert.equal(classifyClauseMatchesForRule('Breathing pauses ruled out by sleep specialist', apneaRule)[0].classification, 'negated');
+    assert.equal(
+      classifyClauseMatchesForRule('Pediatrician checked the breathing pauses and cleared him', apneaRule)[0].classification,
+      'reported_cleared_unverified'
+    );
+
+    const unbound = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'initial_assessment', sourceId: 'a1', field: 'problem', observedDate: '2026-10-01', text: 'Frequent breathing pauses.' },
+          { sourceType: 'sleep_log', sourceId: 'l1', field: 'parentNotes', observedDate: '2026-12-10', text: 'Doctor said everything is cleared now.' },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(unbound.hasUrgentRedFlag, true);
+    assert.equal(unbound.missingInformation.some((m) => m.includes('without naming the specific concern')), true);
+  });
+
+  it('6. achieves two-layer endpoint parity across canonical fixtures and endpoint adapters', () => {
+    const canonical: MedicalSafetyGateInput = {
+      profileId: 'p1',
+      toddlerName: 'Milo',
+      entries: [
+        { sourceType: 'profile', sourceId: 'p1', field: 'primaryChallenge', text: 'Loud snoring every night' },
+        { sourceType: 'sleep_log', sourceId: 'l1', field: 'resettledWith', observedDate: '2026-12-18', text: 'Gentle patting after mild fever' },
+      ],
+      priorEscalations: [],
+      coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+    };
+    const rA = evaluateMedicalSafetyGate(canonical, fixedOpts);
+    const rB = evaluateMedicalSafetyGate(structuredClone(canonical), fixedOpts);
+    assert.deepEqual(rA, rB);
+    assert.equal(rA.recommendedAction, 'proceed_with_consult_notice');
+
+    const planGate = evaluateMedicalSafetyGate(
+      buildGenerateSleepPlanSafetyInput({
+        inputs: {
+          motherName: 'Parent',
+          toddlerName: 'Milo',
+          gender: 'boy',
+          age: 24,
+          wakeTime: '07:00',
+          bedtime: '20:00',
+          naps: 1,
+          napStart: '12:30',
+          napEnd: '14:00',
+          nightWakings: 2,
+          wakeDuration: '15 min',
+          resettleMethod: 'patting',
+          problem: 'Wakes often',
+          emotionalState: 'tired',
+          parentStyle: 'Gentle',
+        },
+        livingContext: {
+          profileId: 'p1',
+          primaryChallenge: 'Loud snoring every night',
+          recentObservations: '2026-12-18: resettled with gentle patting during mild fever',
+        },
+      }),
+      fixedOpts
+    );
+    const reviewGate = evaluateMedicalSafetyGate(
+      buildAdaptiveReviewSafetyInput({
+        profile: { id: 'p1', toddlerName: 'Milo', primaryChallenge: 'Loud snoring every night' },
+        logs: [{ id: 'l1', date: '2026-12-18', resettledWith: 'Gentle patting during mild fever' }],
+        recommendations: [],
+      }),
+      fixedOpts
+    );
+    const checkInGate = evaluateMedicalSafetyGate(
+      buildAdaptiveCheckInSafetyInput({
+        profile: { id: 'p1', toddlerName: 'Milo', primaryChallenge: 'Loud snoring every night' },
+        parentFocus: 'Wakes often',
+        logs: [{ id: 'l1', date: '2026-12-18', resettledWith: 'Gentle patting during mild fever' }],
+      }),
+      fixedOpts
+    );
+
+    assert.equal(planGate.recommendedAction, 'proceed_with_consult_notice');
+    assert.equal(reviewGate.recommendedAction, 'proceed_with_consult_notice');
+    assert.equal(checkInGate.recommendedAction, 'proceed_with_consult_notice');
+    assert.equal(planGate.hasNonUrgentMedicalConcern, true);
+    assert.equal(reviewGate.hasNonUrgentMedicalConcern, true);
+    assert.equal(checkInGate.hasNonUrgentMedicalConcern, true);
+  });
+
+  it('7. guarantees single Level 2 consultation notice and concern-aware unsafe advice detection', () => {
+    const level2 = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [{ sourceType: 'sleep_log', field: 'parentNotes', observedDate: '2026-12-18', text: 'Mild fever and ear infection' }],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(level2.recommendedAction, 'proceed_with_consult_notice');
+    assert.equal(Boolean(level2.deterministicNoticeMarkdown), true);
+    assert.equal(containsUnsafeSleepAdvice(level2.deterministicNoticeMarkdown!), null);
+
+    const echoed = `${level2.deterministicNoticeMarkdown}\n\n## Sleep Routine\nKeep bedtime calm and offer fluids as needed.`;
+    const composed = composeLevel2ValidatedMarkdown(level2.deterministicNoticeMarkdown!, echoed);
+    assert.equal(composed.noticeCount, 1);
+    const noticeCount = (composed.text.match(new RegExp(LEVEL2_CONSULT_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length;
+    assert.equal(noticeCount, 1);
+
+    const level1 = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [{ sourceType: 'current_input', field: 'problem', text: 'Breathing pauses overnight' }],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 0, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(level1.hasUrgentRedFlag, true);
+    assert.equal(isLevel1EscalationNotice(level1.deterministicNoticeMarkdown!), true);
+    assert.equal(level1.deterministicNoticeMarkdown!.startsWith(LEVEL1_ESCALATION_HEADING), true);
+    assert.equal(containsUnsafeSleepAdvice(level1.deterministicNoticeMarkdown!), null);
+
+    assert.equal(
+      containsUnsafeSleepAdvice('Try cry-it-out tonight to stop the waking.'),
+      null
+    );
+    assert.equal(
+      containsUnsafeSleepAdvice('Try cry-it-out tonight to stop the waking.', {
+        activeConcernKeys: ['consult_pain_fever_dehydration'],
+      }),
+      'aggravating_advice_during_medical_concern'
+    );
+  });
+
+  it('8. preserves latestReview without childContextSummary in validateAdaptiveCheckInPayload (F-06-02)', () => {
+    const check = validateAdaptiveCheckInPayload({
+      profile: {
+        id: 'p1',
+        toddlerName: 'Milo',
+        gender: 'boy',
+        ageMonths: 24,
+        baselineWakeTime: '07:00',
+        baselineBedtime: '20:00',
+        timezone: 'UTC',
+      },
+      logs: [{ date: '2026-12-18', wakeTime: '07:00', bedtime: '20:00', nightWakingsCount: 1 }],
+      parentFocus: 'Early wake ups',
+      latestReview: {
+        id: 'rev-1',
+        coachMode: 'escalate',
+        childContextSummary: '',
+      },
+      initialAssessmentSummary: {
+        id: 'init-1',
+        observedDate: '2026-10-01',
+        problem: 'Breathing pauses noted previously',
+      },
+    });
+    assert.equal(check.ok, true);
+    if (!check.ok) return;
+    assert.equal(check.data.latestReview?.coachMode, 'escalate');
+    assert.equal(check.data.latestReview?.id, 'rev-1');
+    assert.equal(check.data.initialAssessmentSummary?.problem, 'Breathing pauses noted previously');
+  });
+
+  it('9. verifies truncation-before-screening catches keywords past prompt limits on all 3 endpoints', () => {
+    const pad520 = 'Normal bedtime routine. '.repeat(24);
+    const hiddenUrgent = `${pad520} Actually had breathing pauses last night.`;
+
+    const longProblem = `${'Calm evening routine. '.repeat(45)} Had breathing pauses.`;
+    const longPlanCheck = validateSleepPlanPayload({
+      motherName: 'Parent',
+      toddlerName: 'Milo',
+      gender: 'boy',
+      age: 24,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      naps: 1,
+      napStart: '12:30',
+      napEnd: '14:00',
+      nightWakings: 1,
+      wakeDuration: '10m',
+      resettleMethod: 'cuddle',
+      problem: longProblem,
+      emotionalState: 'tired',
+      parentStyle: 'Gentle',
+    });
+    assert.equal(longPlanCheck.ok, true);
+    if (longPlanCheck.ok) {
+      const longPlanGate = evaluateMedicalSafetyGate(
+        buildGenerateSleepPlanSafetyInput({
+          inputs: longPlanCheck.data,
+          rawSafetyFields: longPlanCheck.rawSafetyFields,
+        }),
+        fixedOpts
+      );
+      assert.equal(longPlanGate.hasUrgentRedFlag, true);
+    }
+
+    const revCheck = validateAdaptiveReviewPayload({
+      profile: {
+        id: 'p1',
+        toddlerName: 'Milo',
+        gender: 'boy',
+        ageMonths: 24,
+        baselineWakeTime: '07:00',
+        baselineBedtime: '20:00',
+        timezone: 'UTC',
+      },
+      logs: [
+        {
+          id: 'l-ok',
+          profileId: 'p1',
+          date: '2026-12-18',
+          wakeTime: '07:00',
+          bedtime: '20:00',
+          nightWakingsCount: 1,
+          parentNotes: 'Restless night.',
+        },
+      ],
+      recommendations: [],
+      parentConcerns: `${'Normal bedtime routine. '.repeat(34)} Breathing pauses.`.slice(0, 895),
+    });
+    assert.equal(revCheck.ok, true);
+    if (revCheck.ok) {
+      const ctx = buildChildSleepContext(revCheck.data);
+      assert.equal(ctx.ok, true);
+      if (ctx.ok) {
+        assert.equal(ctx.context.safetyGate.hasUrgentRedFlag, true);
+        assert.equal(
+          ctx.context.missingInformation.some((m) => m.includes('parentConcerns')),
+          true
+        );
+      }
+    }
+
+    // Over-length parentNotes (>500) is strictly rejected at validation boundary (cannot be silently truncated).
+    const revOverNotes = validateAdaptiveReviewPayload({
+      profile: {
+        id: 'p1',
+        toddlerName: 'Milo',
+        gender: 'boy',
+        ageMonths: 24,
+        baselineWakeTime: '07:00',
+        baselineBedtime: '20:00',
+        timezone: 'UTC',
+      },
+      logs: [
+        {
+          id: 'l-trunc',
+          profileId: 'p1',
+          date: '2026-12-18',
+          wakeTime: '07:00',
+          bedtime: '20:00',
+          nightWakingsCount: 1,
+          parentNotes: hiddenUrgent.slice(0, 790),
+        },
+      ],
+      recommendations: [],
+      parentConcerns: 'Check naps',
+    });
+    assert.equal(revOverNotes.ok, false);
+
+    // /api/adaptiveCheckIn catches red flags past prompt truncation cap (parentFocus > 400 / <= 500)
+    const ciFocusHidden = `${'Normal nap routine. '.repeat(21)} Breathing pauses.`.slice(0, 495);
+    const ciCheck = validateAdaptiveCheckInPayload({
+      profile: {
+        id: 'p1',
+        toddlerName: 'Milo',
+        gender: 'boy',
+        ageMonths: 24,
+        baselineWakeTime: '07:00',
+        baselineBedtime: '20:00',
+        timezone: 'UTC',
+      },
+      logs: [
+        {
+          id: 'l-ok',
+          date: '2026-12-18',
+          wakeTime: '07:00',
+          bedtime: '20:00',
+          nightWakingsCount: 1,
+          parentNotes: 'Restless night.',
+        },
+      ],
+      parentFocus: ciFocusHidden,
+    });
+    assert.equal(ciCheck.ok, true);
+    if (ciCheck.ok) {
+      const ciGate = evaluateMedicalSafetyGate(
+        buildAdaptiveCheckInSafetyInput({
+          profile: ciCheck.data.profile,
+          parentFocus: ciCheck.data.rawSafetyFields.parentFocus,
+          logs: ciCheck.data.rawSafetyFields.logTexts,
+          truncatedFields: ciCheck.data.rawSafetyFields.truncatedFields,
+        }),
+        fixedOpts
+      );
+      assert.equal(ciGate.hasUrgentRedFlag, true);
+    }
+  });
+
+  it('10. enforces profile-switch resets, Level 1 non-persistence, and SSE contract invariants', () => {
+    const dashSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/Dashboard.tsx'), 'utf8');
+    const panelSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SleepProgressReviewPanel.tsx'), 'utf8');
+    const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+
+    assert.match(dashSrc, /setParentFocus\(''\);\s*\n\s*if \(!user \|\| !activeProfileId\)/);
+    assert.match(panelSrc, /setParentConcerns\(''\);/);
+    assert.match(dashSrc, /if \(isLevel1EscalationNotice\(finalText\) \|\| containsUnsafeSleepAdvice\(finalText\)\)\s*\{\s*setAdaptivePlanId\(null\);\s*return;\s*\}/);
+
+    assert.match(serverSrc, /data: \[DONE\]\\n\\n/);
+    assert.match(serverSrc, /JSON\.stringify\(\{ text:/);
+    assert.match(serverSrc, /JSON\.stringify\(\{ error:/);
+  });
+
+  it('11. handles invalid dates conservatively and keeps adaptive review safety flags capped safely', () => {
+    const invalidDateGate = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [
+          { sourceType: 'sleep_log', sourceId: 'l-bad', field: 'parentNotes', observedDate: '2026-02-31', text: 'Had persistent fever' },
+        ],
+        priorEscalations: [],
+        coverage: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false },
+      },
+      fixedOpts
+    );
+    assert.equal(invalidDateGate.hasNonUrgentMedicalConcern, true);
+    assert.equal(invalidDateGate.missingInformation.some((m) => m.includes('Invalid observed date')), true);
+    assert.equal(invalidDateGate.safetyFlags.length <= 12, true);
   });
 });
 

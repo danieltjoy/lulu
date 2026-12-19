@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, Loader2, ClipboardCheck, ArrowRight } from 'lucide-react';
 import { ChildProfileRecord, getTodayDateString } from '../utils/sleepProfileAnalytics';
 import { upsertDailyCheckInLog } from '../services/adaptiveReviewService';
@@ -24,6 +24,20 @@ export default function DailyCheckInCard({
   onOpenProgressReview,
 }: DailyCheckInCardProps) {
   const [date, setDate] = useState(() => getTodayDateString(profile.timezone));
+  const dateManuallyChangedRef = useRef(false);
+  const prevProfileIdRef = useRef(profile.id);
+
+  useEffect(() => {
+    if (prevProfileIdRef.current !== profile.id) {
+      prevProfileIdRef.current = profile.id;
+      dateManuallyChangedRef.current = false;
+      setDate(getTodayDateString(profile.timezone));
+      return;
+    }
+    if (!dateManuallyChangedRef.current) {
+      setDate(getTodayDateString(profile.timezone));
+    }
+  }, [profile.id, profile.timezone]);
   const [bedtimeOutcome, setBedtimeOutcome] = useState('');
   const [nightWakingsCount, setNightWakingsCount] = useState('');
   const [resettledWith, setResettledWith] = useState('');
@@ -63,15 +77,18 @@ export default function DailyCheckInCard({
 
     setSaving(true);
     try {
+      const lowerBedtime = bedtimeOutcome.toLowerCase();
       const resistedBedtime =
-        bedtimeOutcome.toLowerCase().includes('resist') ||
-        bedtimeOutcome.toLowerCase().includes('stalling') ||
-        bedtimeOutcome.toLowerCase().includes('tears');
+        lowerBedtime.includes('resist') ||
+        lowerBedtime.includes('stalling') ||
+        lowerBedtime.includes('protest') ||
+        lowerBedtime.includes('tears') ||
+        lowerBedtime.includes('cry');
 
       await upsertDailyCheckInLog(userId, profile.id, {
         date,
         bedtimeOutcome: bedtimeOutcome.trim() || undefined,
-        resistedBedtime: bedtimeOutcome ? resistedBedtime : undefined,
+        resistedBedtime: bedtimeOutcome.trim() ? resistedBedtime : undefined,
         nightWakingsCount: nightWakingsCount === '' ? undefined : Number(nightWakingsCount),
         resettledWith: resettledWith.trim() || undefined,
         napSummary,
@@ -125,7 +142,10 @@ export default function DailyCheckInCard({
             id="checkin-date"
             type="date"
             value={date}
-            onChange={(e) => setDate(e.target.value)}
+            onChange={(e) => {
+              dateManuallyChangedRef.current = true;
+              setDate(e.target.value);
+            }}
             className="px-3 py-1.5 text-xs border rounded-lg bg-neutral-bg border-sage-light text-neutral-text tabular-nums"
           />
         </div>
