@@ -15,6 +15,10 @@ import {
   fetchSleepLogsPage,
   fetchUserAssessments,
 } from './services/sleepProfileService';
+import {
+  fetchRecommendationHistory,
+  fetchSleepReviews,
+} from './services/adaptiveReviewService';
 
 export default function App() {
   const [searchParams] = useSearchParams();
@@ -131,15 +135,30 @@ export default function App() {
 
     let livingContext;
     if (user && selectedProfile?.id) {
+      const childAssessments = assessments.filter((a) => a.profileId === selectedProfile.id);
+      const initialAssessment =
+        childAssessments.find((a) => a.source === 'initial_assessment') ||
+        childAssessments[childAssessments.length - 1] ||
+        null;
+      const latestAssessment = childAssessments[0] || null;
       try {
-        const logPage = await fetchSleepLogsPage(user.uid, selectedProfile.id, { pageSize: 90 });
-        const latestAssessment = assessments.find((a) => a.profileId === selectedProfile.id) || null;
+        const [logPage, childReviews, childRecommendations] = await Promise.all([
+          fetchSleepLogsPage(user.uid, selectedProfile.id, { pageSize: 90 }),
+          fetchSleepReviews(user.uid, selectedProfile.id, 20).catch(() => []),
+          fetchRecommendationHistory(user.uid, selectedProfile.id, 50).catch(() => []),
+        ]);
         livingContext = buildLivingContextForChild(selectedProfile, logPage.logs, latestAssessment, {
           hasMoreUnfetchedLogs: logPage.hasMore,
+          initialAssessment,
+          latestAssessment,
+          reviews: childReviews,
+          recommendations: childRecommendations,
         });
       } catch {
-        livingContext = buildLivingContextForChild(selectedProfile, [], null, {
+        livingContext = buildLivingContextForChild(selectedProfile, [], latestAssessment, {
           hasMoreUnfetchedLogs: 'unknown',
+          initialAssessment,
+          latestAssessment,
         });
       }
     }

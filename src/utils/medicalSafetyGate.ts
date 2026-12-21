@@ -87,6 +87,8 @@ export interface HistoricalCoverageMetadata {
   oldestScannedDate?: string;
   hasMoreUnfetchedLogs: boolean | 'unknown';
   digestTruncated?: boolean;
+  undatedEntriesSkippedCount?: number;
+  invalidDateEntriesSkippedCount?: number;
 }
 
 export interface StructuredConcernStatusUpdate {
@@ -369,6 +371,8 @@ export function buildHistoricalSafetyDigest(
 } {
   const candidates: Array<LivingHistoricalDigestItem> = [];
   let oldestDate: string | undefined;
+  let undatedEntriesSkippedCount = 0;
+  let invalidDateEntriesSkippedCount = 0;
 
   const scanText = (
     sourceType: HistoricalSafetyDigestEntry['sourceType'],
@@ -378,7 +382,12 @@ export function buildHistoricalSafetyDigest(
     text: string | undefined
   ) => {
     const cleanText = sanitizePromptTextNoTruncate(text);
-    if (!cleanText || !observedDate || !isValidCalendarDate(observedDate)) return;
+    if (!cleanText) return;
+    const trimmedDate = typeof observedDate === 'string' ? observedDate.trim() : '';
+    const dateIsMissing = !trimmedDate;
+    const dateIsInvalid = Boolean(trimmedDate) && !isValidCalendarDate(trimmedDate);
+    let entryMatchedPositive = false;
+
     for (const rule of MEDICAL_SIGNAL_RULES) {
       const outcomes = classifyClauseMatchesForRule(cleanText, rule);
       const positive = outcomes.find(
@@ -388,16 +397,25 @@ export function buildHistoricalSafetyDigest(
           o.classification === 'symptom_reported_stopped_unverified'
       );
       if (positive) {
+        entryMatchedPositive = true;
+        if (dateIsMissing || dateIsInvalid) {
+          continue;
+        }
         candidates.push({
           sourceType,
           ...(sourceId && isValidIdString(sourceId) ? { sourceId } : {}),
           field,
-          observedDate,
+          observedDate: trimmedDate,
           signalKey: rule.signalKey,
           severity: rule.severity,
           excerpt: sanitizePromptText(positive.clause, 120),
         });
       }
+    }
+
+    if (entryMatchedPositive) {
+      if (dateIsMissing) undatedEntriesSkippedCount += 1;
+      else if (dateIsInvalid) invalidDateEntriesSkippedCount += 1;
     }
   };
 
@@ -444,8 +462,115 @@ export function buildHistoricalSafetyDigest(
       ...(oldestDate ? { oldestScannedDate: oldestDate } : {}),
       hasMoreUnfetchedLogs: options?.hasMoreUnfetchedLogs ?? 'unknown',
       ...(digestTruncated ? { digestTruncated: true } : {}),
+      ...(undatedEntriesSkippedCount > 0 ? { undatedEntriesSkippedCount } : {}),
+      ...(invalidDateEntriesSkippedCount > 0 ? { invalidDateEntriesSkippedCount } : {}),
     },
   };
+}
+
+export interface HistoricalExtraEntryInput {
+  assessments?: Array<{
+    id?: string;
+    source?: string;
+    observedDate?: string;
+    problem?: string;
+    resettleMethod?: string;
+    emotionalState?: string;
+    isInitial?: boolean;
+  } | null | undefined>;
+  reviews?: Array<{
+    id?: string;
+    observedDate?: string;
+    childContextSummary?: string;
+    nextReviewSuggested?: string;
+    parentConcerns?: string;
+    areasNeedingAttention?: string[];
+  } | null | undefined>;
+  recommendations?: Array<{
+    id?: string;
+    observedDate?: string;
+    title?: string;
+    description?: string;
+    reason?: string;
+    parentComment?: string;
+  } | null | undefined>;
+}
+
+/**
+ * Pure extractor that gathers safety-relevant text fields across distinct initial/latest
+ * assessments (including emotionalState), older and current reviews (summaries, nextReviewSuggested,
+ * parentConcerns, areasNeedingAttention), and all recommendations (open, paused, completed, and
+ * superseded) for scanning by `buildHistoricalSafetyDigest`.
+ */
+export function collectHistoricalSafetyExtraEntries(
+  input: HistoricalExtraEntryInput
+): Array<{
+  sourceType: HistoricalSafetyDigestEntry['sourceType'];
+  sourceId?: string;
+  field: string;
+  observedDate?: string;
+  text?: string;
+}> {
+  const entries: Array<{
+    sourceType: HistoricalSafetyDigestEntry['sourceType'];
+    sourceId?: string;
+    field: string;
+    observedDate?: string;
+    text?: string;
+  }> = [];
+
+  for (const assm of input.assessments || []) {
+    if (!assm) continue;
+    const sourceType: HistoricalSafetyDigestEntry['sourceType'] =
+      assm.isInitial || assm.source === 'initial_assessment'
+        ? 'initial_assessment'
+        : 'latest_assessment';
+    if (assm.problem) {
+      entries.push({ sourceType, sourceId: assm.id, field: 'problem', observedDate: assm.observedDate, text: assm.problem });
+    }
+    if (assm.resettleMethod) {
+      entries.push({ sourceType, sourceId: assm.id, field: 'resettleMethod', observedDate: assm.observedDate, text: assm.resettleMethod });
+    }
+    if (assm.emotionalState) {
+      entries.push({ sourceType, sourceId: assm.id, field: 'emotionalState', observedDate: assm.observedDate, text: assm.emotionalState });
+    }
+  }
+
+  for (const rev of input.reviews || []) {
+    if (!rev) continue;
+    if (rev.childContextSummary) {
+      entries.push({ sourceType: 'previous_review', sourceId: rev.id, field: 'childContextSummary', observedDate: rev.observedDate, text: rev.childContextSummary });
+    }
+    if (rev.nextReviewSuggested) {
+      entries.push({ sourceType: 'previous_review', sourceId: rev.id, field: 'nextReviewSuggested', observedDate: rev.observedDate, text: rev.nextReviewSuggested });
+    }
+    if (rev.parentConcerns) {
+      entries.push({ sourceType: 'previous_review', sourceId: rev.id, field: 'parentConcerns', observedDate: rev.observedDate, text: rev.parentConcerns });
+    }
+    for (const area of rev.areasNeedingAttention || []) {
+      if (area) {
+        entries.push({ sourceType: 'previous_review', sourceId: rev.id, field: 'areasNeedingAttention', observedDate: rev.observedDate, text: area });
+      }
+    }
+  }
+
+  for (const rec of input.recommendations || []) {
+    if (!rec) continue;
+    if (rec.title) {
+      entries.push({ sourceType: 'recommendation', sourceId: rec.id, field: 'title', observedDate: rec.observedDate, text: rec.title });
+    }
+    if (rec.description) {
+      entries.push({ sourceType: 'recommendation', sourceId: rec.id, field: 'description', observedDate: rec.observedDate, text: rec.description });
+    }
+    if (rec.reason) {
+      entries.push({ sourceType: 'recommendation', sourceId: rec.id, field: 'reason', observedDate: rec.observedDate, text: rec.reason });
+    }
+    if (rec.parentComment) {
+      entries.push({ sourceType: 'recommendation', sourceId: rec.id, field: 'parentComment', observedDate: rec.observedDate, text: rec.parentComment });
+    }
+  }
+
+  return entries;
 }
 
 /**
@@ -988,6 +1113,16 @@ export function evaluateMedicalSafetyGate(
       `Client-supplied historical safety digest exceeded ${MAX_HISTORICAL_DIGEST_ENTRIES} entries; urgent signals were prioritised and some older entries may be omitted.`
     );
   }
+  if ((input.coverage.undatedEntriesSkippedCount ?? 0) > 0) {
+    missingInformation.push(
+      `${input.coverage.undatedEntriesSkippedCount} historical safety-relevant note(s) lacked a date and were omitted from the dated client digest (dates were not invented); review original records directly.`
+    );
+  }
+  if ((input.coverage.invalidDateEntriesSkippedCount ?? 0) > 0) {
+    missingInformation.push(
+      `${input.coverage.invalidDateEntriesSkippedCount} historical safety-relevant note(s) had an invalid calendar date and were omitted from the dated client digest (dates were not invented); review original records directly.`
+    );
+  }
   if (input.coverage.hasMoreUnfetchedLogs === true || input.coverage.hasMoreUnfetchedLogs === 'unknown') {
     const rawCount = input.coverage.rawLogsScreenedCount;
     const clientCount = input.coverage.clientDigestLogsScannedCount ?? rawCount;
@@ -1087,6 +1222,8 @@ export function buildGenerateSleepPlanSafetyInput(params: {
     problem: string;
     resettleMethod: string;
     emotionalState: string;
+    recentObservations?: string;
+    previousAssessmentSummary?: string;
     truncatedFields: string[];
   };
   livingContext?: LivingProfileContextPayload;
@@ -1110,20 +1247,24 @@ export function buildGenerateSleepPlanSafetyInput(params: {
     for (const [field, val] of profileFields) {
       if (val) entries.push({ sourceType: 'profile', sourceId: livingContext.profileId, field, text: val });
     }
-    if (livingContext.recentObservations) {
-      entries.push({
-        sourceType: 'sleep_log',
-        field: 'recentObservations',
-        text: livingContext.recentObservations,
-      });
-    }
-    if (livingContext.previousAssessmentSummary) {
-      entries.push({
-        sourceType: 'initial_assessment',
-        field: 'previousAssessmentSummary',
-        text: livingContext.previousAssessmentSummary,
-      });
-    }
+  }
+
+  const recentObservationsText = rawSafetyFields?.recentObservations ?? livingContext?.recentObservations;
+  if (recentObservationsText) {
+    entries.push({
+      sourceType: 'sleep_log',
+      field: 'recentObservations',
+      text: recentObservationsText,
+    });
+  }
+  const previousAssessmentText =
+    rawSafetyFields?.previousAssessmentSummary ?? livingContext?.previousAssessmentSummary;
+  if (previousAssessmentText) {
+    entries.push({
+      sourceType: 'initial_assessment',
+      field: 'previousAssessmentSummary',
+      text: previousAssessmentText,
+    });
   }
 
   return {
@@ -1138,6 +1279,12 @@ export function buildGenerateSleepPlanSafetyInput(params: {
       oldestScannedDate: livingContext?.safetyCoverage?.oldestScannedDate,
       hasMoreUnfetchedLogs: livingContext?.safetyCoverage?.hasMoreUnfetchedLogs ?? 'unknown',
       digestTruncated: livingContext?.safetyCoverage?.digestTruncated,
+      ...(livingContext?.safetyCoverage?.undatedEntriesSkippedCount !== undefined
+        ? { undatedEntriesSkippedCount: livingContext.safetyCoverage.undatedEntriesSkippedCount }
+        : {}),
+      ...(livingContext?.safetyCoverage?.invalidDateEntriesSkippedCount !== undefined
+        ? { invalidDateEntriesSkippedCount: livingContext.safetyCoverage.invalidDateEntriesSkippedCount }
+        : {}),
     },
     truncatedFields: rawSafetyFields?.truncatedFields,
   };
@@ -1314,6 +1461,12 @@ export function buildAdaptiveReviewSafetyInput(params: {
       oldestScannedDate: oldestLogDate,
       hasMoreUnfetchedLogs: params.safetyCoverage?.hasMoreUnfetchedLogs ?? 'unknown',
       digestTruncated: params.safetyCoverage?.digestTruncated,
+      ...(params.safetyCoverage?.undatedEntriesSkippedCount !== undefined
+        ? { undatedEntriesSkippedCount: params.safetyCoverage.undatedEntriesSkippedCount }
+        : {}),
+      ...(params.safetyCoverage?.invalidDateEntriesSkippedCount !== undefined
+        ? { invalidDateEntriesSkippedCount: params.safetyCoverage.invalidDateEntriesSkippedCount }
+        : {}),
     },
     truncatedFields: params.truncatedFields,
   };
@@ -1363,12 +1516,14 @@ export function buildAdaptiveCheckInSafetyInput(params: {
     observedDate?: string;
     problem?: string;
     resettleMethod?: string;
+    emotionalState?: string;
   } | null;
   latestAssessmentSummary?: {
     id?: string;
     observedDate?: string;
     problem?: string;
     resettleMethod?: string;
+    emotionalState?: string;
   } | null;
   historicalSafetyDigest?: HistoricalSafetyDigestEntry[];
   safetyCoverage?: LivingSafetyCoverage;

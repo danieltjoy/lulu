@@ -26,7 +26,11 @@ import {
   RecommendationStatus,
   SleepReviewRecord,
 } from '../utils/adaptiveSafety';
-import { buildHistoricalSafetyDigest } from '../utils/medicalSafetyGate';
+import {
+  buildHistoricalSafetyDigest,
+  collectHistoricalSafetyExtraEntries,
+} from '../utils/medicalSafetyGate';
+import { isValidCalendarDate } from '../utils/sleepValidation';
 import { analyzeSleepPatterns, PeriodSleepMetrics } from '../services/sleepPatternAnalyzer';
 import { requestAdaptiveSleepReview } from '../services/geminiService';
 import {
@@ -38,6 +42,7 @@ interface SleepProgressReviewPanelProps {
   userId: string;
   profile: ChildProfileRecord;
   logs: SleepLogEntry[];
+  loadingLogs?: boolean;
   hasMoreLogs?: boolean;
   assessments: AssessmentRecord[];
   plans: any[];
@@ -76,6 +81,7 @@ export default function SleepProgressReviewPanel({
   userId,
   profile,
   logs,
+  loadingLogs = false,
   hasMoreLogs,
   assessments,
   plans,
@@ -130,15 +136,20 @@ export default function SleepProgressReviewPanel({
     });
   }, [reviews]);
 
+  const scopedLogs = useMemo(
+    () => logs.filter((l) => !l.profileId || l.profileId === profile.id),
+    [logs, profile.id]
+  );
+
   const deterministicReport = useMemo(
     () =>
-      analyzeSleepPatterns(logs, {
+      analyzeSleepPatterns(scopedLogs, {
         ageMonths: profile.ageMonths,
         timezone: profile.timezone,
         baselineBedtime: profile.baselineBedtime,
         baselineWakeTime: profile.baselineWakeTime,
       }),
-    [logs, profile.ageMonths, profile.timezone, profile.baselineBedtime, profile.baselineWakeTime]
+    [scopedLogs, profile.ageMonths, profile.timezone, profile.baselineBedtime, profile.baselineWakeTime]
   );
 
   const selectedPeriodSlice: PeriodSleepMetrics = useMemo(() => {
@@ -187,7 +198,7 @@ export default function SleepProgressReviewPanel({
   );
 
   const handleRunReview = async () => {
-    if (!profile.id || inFlightRef.current) return;
+    if (!profile.id || inFlightRef.current || loadingLogs) return;
     const targetProfileId = profile.id;
     const targetProfile = profile;
     inFlightRef.current = true;
@@ -206,9 +217,61 @@ export default function SleepProgressReviewPanel({
       }
       const idToken = await currentUser.getIdToken();
 
+      const extraEntries = collectHistoricalSafetyExtraEntries({
+        assessments: [
+          ...(initialAssessment
+            ? [{
+                id: initialAssessment.id,
+                source: initialAssessment.source,
+                isInitial: true,
+                observedDate: formatTimestampDate(initialAssessment.createdAt, targetProfile.timezone) || undefined,
+                problem: initialAssessment.problem,
+                resettleMethod: initialAssessment.resettleMethod,
+                emotionalState: initialAssessment.emotionalState,
+              }]
+            : []),
+          ...(latestAssessment && (!initialAssessment || latestAssessment.id !== initialAssessment.id)
+            ? [{
+                id: latestAssessment.id,
+                source: latestAssessment.source,
+                isInitial: latestAssessment.source === 'initial_assessment',
+                observedDate: formatTimestampDate(latestAssessment.createdAt, targetProfile.timezone) || undefined,
+                problem: latestAssessment.problem,
+                resettleMethod: latestAssessment.resettleMethod,
+                emotionalState: latestAssessment.emotionalState,
+              }]
+            : []),
+        ],
+        reviews: reviews.map((rev) => ({
+          id: rev.id,
+          observedDate: formatTimestampDate(rev.createdAt, targetProfile.timezone) || undefined,
+          childContextSummary: rev.childContextSummary,
+          nextReviewSuggested: rev.nextReviewSuggested,
+          parentConcerns: rev.parentConcerns,
+          areasNeedingAttention: rev.progressSummary?.areasNeedingAttention,
+        })),
+        recommendations: recommendations.map((rec) => {
+          const trimmedReviewDate = typeof rec.reviewDate === 'string' ? rec.reviewDate.trim() : '';
+          const validReviewDate = trimmedReviewDate && isValidCalendarDate(trimmedReviewDate) ? trimmedReviewDate : undefined;
+          const fallbackTsDate =
+            formatTimestampDate(rec.updatedAt, targetProfile.timezone) ||
+            formatTimestampDate(rec.createdAt, targetProfile.timezone) ||
+            undefined;
+          return {
+            id: rec.id,
+            observedDate: validReviewDate || fallbackTsDate || (trimmedReviewDate || undefined),
+            title: rec.title,
+            description: rec.description,
+            reason: rec.reason,
+            parentComment: rec.parentComment,
+          };
+        }),
+      });
+
       const { digest: historicalSafetyDigest, coverage: safetyCoverage } =
-        buildHistoricalSafetyDigest(logs, {
+        buildHistoricalSafetyDigest(scopedLogs, {
           hasMoreUnfetchedLogs: hasMoreLogs ?? 'unknown',
+          extraEntries: extraEntries.length > 0 ? extraEntries : undefined,
         });
       const prevReviewDate = reviews[0]
         ? formatTimestampDate(reviews[0].createdAt, targetProfile.timezone) || undefined
@@ -221,7 +284,7 @@ export default function SleepProgressReviewPanel({
         },
         initialAssessment,
         latestAssessment,
-        logs: logs.slice(0, 60),
+        logs: scopedLogs.slice(0, 60),
         recommendations: recommendations.slice(0, 12),
         previousPlans: childPlansSummary,
         previousReviewSummary: reviews[0]
@@ -401,7 +464,7 @@ export default function SleepProgressReviewPanel({
               Sleep Progress Review for {profile.toddlerName}
             </h2>
             <p className="text-xs sm:text-sm text-neutral-muted mt-1">
-              Synthesises {profile.toddlerName}&apos;s profile, initial baseline, {logs.length} sleep record(s), daily check-ins, and recommendation feedback before suggesting small, next-step adjustments.
+              Synthesises {profile.toddlerName}&apos;s profile, initial baseline, {scopedLogs.length} sleep record(s), daily check-ins, and recommendation feedback before suggesting small, next-step adjustments.
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-neutral-bg rounded-xl border border-sage-tint shrink-0">
@@ -503,7 +566,7 @@ export default function SleepProgressReviewPanel({
           />
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || loadingLogs}
             onClick={handleRunReview}
             className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-navy-deep hover:bg-navy-medium text-neutral-bg text-sm font-medium transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
           >
@@ -531,8 +594,9 @@ export default function SleepProgressReviewPanel({
             </div>
             <button
               type="button"
+              disabled={loading || loadingLogs}
               onClick={handleRunReview}
-              className="inline-flex items-center gap-1 font-semibold text-navy-deep hover:underline whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1 font-semibold text-navy-deep hover:underline disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Retry
@@ -580,7 +644,7 @@ export default function SleepProgressReviewPanel({
           <p className="text-xs sm:text-sm text-neutral-muted max-w-xl mx-auto">
             Click <strong>Review My Child&apos;s Sleep Progress</strong> above to generate a history-aware coaching review comparing recent patterns against previous recommendations and daily check-ins.
           </p>
-          {logs.length === 0 && onOpenDailyCheckIn && (
+          {scopedLogs.length === 0 && onOpenDailyCheckIn && (
             <button
               type="button"
               onClick={onOpenDailyCheckIn}

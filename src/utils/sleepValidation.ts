@@ -37,6 +37,8 @@ export interface LivingSafetyCoverage {
   oldestScannedDate?: string;
   hasMoreUnfetchedLogs?: boolean | 'unknown';
   digestTruncated?: boolean;
+  undatedEntriesSkippedCount?: number;
+  invalidDateEntriesSkippedCount?: number;
 }
 
 export interface LivingProfileContextPayload {
@@ -60,6 +62,8 @@ export interface RawSleepPlanSafetyFields {
   problem: string;
   resettleMethod: string;
   emotionalState: string;
+  recentObservations?: string;
+  previousAssessmentSummary?: string;
   truncatedFields: string[];
 }
 
@@ -199,6 +203,18 @@ const SAFETY_COVERAGE_ALLOWED_KEYS = new Set([
   'oldestScannedDate',
   'hasMoreUnfetchedLogs',
   'digestTruncated',
+  'undatedEntriesSkippedCount',
+  'invalidDateEntriesSkippedCount',
+]);
+
+export const KNOWN_MEDICAL_SIGNAL_KEYS: ReadonlySet<string> = new Set([
+  'urgent_breathing_pauses',
+  'urgent_breathing_difficulty',
+  'urgent_discolouration',
+  'urgent_unresponsive_lethargy',
+  'urgent_seizure',
+  'consult_noisy_breathing',
+  'consult_pain_fever_dehydration',
 ]);
 
 /**
@@ -281,8 +297,8 @@ export function validateLivingContext(raw: unknown):
     ['nightResettleMethod', 250],
     ['primaryChallenge', 1200],
     ['recentLogsSummary', 1200],
-    ['recentObservations', 700],
-    ['previousAssessmentSummary', 700],
+    ['recentObservations', 1200],
+    ['previousAssessmentSummary', 1200],
     ['missingOrUnknownNotes', 500],
   ];
 
@@ -338,8 +354,8 @@ export function validateLivingContext(raw: unknown):
       if (typeof d.observedDate !== 'string' || !isValidCalendarDate(d.observedDate)) {
         return { ok: false, error: `historicalSafetyDigest[${i}].observedDate must be a valid YYYY-MM-DD date.` };
       }
-      if (typeof d.signalKey !== 'string' || !d.signalKey.trim() || d.signalKey.length > 80) {
-        return { ok: false, error: `historicalSafetyDigest[${i}].signalKey is invalid.` };
+      if (typeof d.signalKey !== 'string' || !KNOWN_MEDICAL_SIGNAL_KEYS.has(d.signalKey.trim())) {
+        return { ok: false, error: `historicalSafetyDigest[${i}].signalKey is unknown.` };
       }
       if (d.severity !== 'urgent_medical' && d.severity !== 'pediatrician_consult') {
         return { ok: false, error: `historicalSafetyDigest[${i}].severity is invalid.` };
@@ -377,6 +393,22 @@ export function validateLivingContext(raw: unknown):
     }
     if (cov.digestTruncated !== undefined && typeof cov.digestTruncated !== 'boolean') {
       return { ok: false, error: 'safetyCoverage.digestTruncated must be a boolean.' };
+    }
+    if (
+      cov.undatedEntriesSkippedCount !== undefined &&
+      (typeof cov.undatedEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.undatedEntriesSkippedCount) ||
+        cov.undatedEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, error: 'safetyCoverage.undatedEntriesSkippedCount must be a non-negative integer.' };
+    }
+    if (
+      cov.invalidDateEntriesSkippedCount !== undefined &&
+      (typeof cov.invalidDateEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.invalidDateEntriesSkippedCount) ||
+        cov.invalidDateEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, error: 'safetyCoverage.invalidDateEntriesSkippedCount must be a non-negative integer.' };
     }
   }
 
@@ -513,6 +545,22 @@ export function validateSleepPlanPayload(raw: unknown): ValidationResult | Valid
   }
   const livingContext = livingCheck.data;
 
+  let rawRecentObservations: string | undefined;
+  let rawPreviousAssessmentSummary: string | undefined;
+  if (body.livingContext && typeof body.livingContext === 'object' && !Array.isArray(body.livingContext)) {
+    const rawLiving = body.livingContext as Record<string, unknown>;
+    const unclippedObs = sanitizePromptTextNoTruncate(rawLiving.recentObservations);
+    const unclippedPrevAssm = sanitizePromptTextNoTruncate(rawLiving.previousAssessmentSummary);
+    if (unclippedObs) {
+      rawRecentObservations = unclippedObs;
+      if (unclippedObs.length > 600) truncatedFields.push('livingContext.recentObservations');
+    }
+    if (unclippedPrevAssm) {
+      rawPreviousAssessmentSummary = unclippedPrevAssm;
+      if (unclippedPrevAssm.length > 600) truncatedFields.push('livingContext.previousAssessmentSummary');
+    }
+  }
+
   return {
     ok: true,
     data: {
@@ -537,6 +585,8 @@ export function validateSleepPlanPayload(raw: unknown): ValidationResult | Valid
       problem: rawProblemNoTrunc,
       resettleMethod: rawResettleNoTrunc,
       emotionalState: rawEmotionalNoTrunc,
+      ...(rawRecentObservations ? { recentObservations: rawRecentObservations } : {}),
+      ...(rawPreviousAssessmentSummary ? { previousAssessmentSummary: rawPreviousAssessmentSummary } : {}),
       truncatedFields,
     },
   };

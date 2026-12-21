@@ -1,4 +1,5 @@
 import {
+  KNOWN_MEDICAL_SIGNAL_KEYS,
   findUnexpectedKeys,
   isValidCalendarDate,
   isValidIanaTimezone,
@@ -157,6 +158,7 @@ export interface AdaptiveCheckInAssessmentContext {
   observedDate?: string;
   problem?: string;
   resettleMethod?: string;
+  emotionalState?: string;
 }
 
 export interface AdaptiveCheckInDigestItem {
@@ -180,6 +182,8 @@ export interface AdaptiveCheckInSafetyCoverage {
   oldestScannedDate?: string;
   hasMoreUnfetchedLogs?: boolean | 'unknown';
   digestTruncated?: boolean;
+  undatedEntriesSkippedCount?: number;
+  invalidDateEntriesSkippedCount?: number;
 }
 
 export interface AdaptiveCheckInRawSafetyFields {
@@ -967,6 +971,7 @@ const CHECK_IN_ASSESSMENT_SUMMARY_KEYS = new Set([
   'observedDate',
   'problem',
   'resettleMethod',
+  'emotionalState',
 ]);
 
 const CHECK_IN_DIGEST_ITEM_KEYS = new Set([
@@ -993,6 +998,8 @@ const CHECK_IN_SAFETY_COVERAGE_KEYS = new Set([
   'oldestScannedDate',
   'hasMoreUnfetchedLogs',
   'digestTruncated',
+  'undatedEntriesSkippedCount',
+  'invalidDateEntriesSkippedCount',
 ]);
 
 const ALLOWED_CHECKIN_REC_STATUSES = new Set([
@@ -1782,10 +1789,15 @@ export function validateAdaptiveCheckInPayload(
     if (obj.resettleMethod !== undefined && (typeof obj.resettleMethod !== 'string' || obj.resettleMethod.length > 350)) {
       return { ok: false, status: 400, error: `${label}.resettleMethod exceeds maximum length.` };
     }
+    if (obj.emotionalState !== undefined && (typeof obj.emotionalState !== 'string' || obj.emotionalState.length > 250)) {
+      return { ok: false, status: 400, error: `${label}.emotionalState exceeds maximum length.` };
+    }
     const prob = sanitizePromptTextNoTruncate(obj.problem);
     const resM = sanitizePromptTextNoTruncate(obj.resettleMethod);
+    const emo = sanitizePromptTextNoTruncate(obj.emotionalState);
     if (prob.length > 1000) truncatedFields.push(`${label}.problem`);
     if (resM.length > 300) truncatedFields.push(`${label}.resettleMethod`);
+    if (emo.length > 200) truncatedFields.push(`${label}.emotionalState`);
     return {
       ok: true,
       data: {
@@ -1793,6 +1805,7 @@ export function validateAdaptiveCheckInPayload(
         ...(typeof obj.observedDate === 'string' && obj.observedDate.trim() ? { observedDate: obj.observedDate.trim() } : {}),
         ...(prob ? { problem: prob } : {}),
         ...(resM ? { resettleMethod: resM } : {}),
+        ...(emo ? { emotionalState: emo } : {}),
       },
     };
   };
@@ -1830,8 +1843,8 @@ export function validateAdaptiveCheckInPayload(
       if (typeof d.observedDate !== 'string' || !isValidCalendarDate(d.observedDate)) {
         return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].observedDate must be a valid YYYY-MM-DD date.` };
       }
-      if (typeof d.signalKey !== 'string' || !d.signalKey.trim() || d.signalKey.length > 80) {
-        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].signalKey is invalid.` };
+      if (typeof d.signalKey !== 'string' || !KNOWN_MEDICAL_SIGNAL_KEYS.has(d.signalKey.trim())) {
+        return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].signalKey is unknown.` };
       }
       if (d.severity !== 'urgent_medical' && d.severity !== 'pediatrician_consult') {
         return { ok: false, status: 400, error: `historicalSafetyDigest[${i}].severity is invalid.` };
@@ -1861,6 +1874,22 @@ export function validateAdaptiveCheckInPayload(
     if (bad.length > 0) {
       return { ok: false, status: 400, error: `Unsupported field(s) in safetyCoverage: ${bad.join(', ')}.` };
     }
+    if (
+      cov.undatedEntriesSkippedCount !== undefined &&
+      (typeof cov.undatedEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.undatedEntriesSkippedCount) ||
+        cov.undatedEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, status: 400, error: 'safetyCoverage.undatedEntriesSkippedCount must be a non-negative integer.' };
+    }
+    if (
+      cov.invalidDateEntriesSkippedCount !== undefined &&
+      (typeof cov.invalidDateEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.invalidDateEntriesSkippedCount) ||
+        cov.invalidDateEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, status: 400, error: 'safetyCoverage.invalidDateEntriesSkippedCount must be a non-negative integer.' };
+    }
     safetyCoverage = {
       ...(typeof cov.clientLogsScannedCount === 'number' && Number.isFinite(cov.clientLogsScannedCount) && cov.clientLogsScannedCount >= 0
         ? { clientLogsScannedCount: Math.round(cov.clientLogsScannedCount) }
@@ -1872,6 +1901,12 @@ export function validateAdaptiveCheckInPayload(
         ? { hasMoreUnfetchedLogs: cov.hasMoreUnfetchedLogs }
         : {}),
       ...(typeof cov.digestTruncated === 'boolean' ? { digestTruncated: cov.digestTruncated } : {}),
+      ...(typeof cov.undatedEntriesSkippedCount === 'number' && Number.isInteger(cov.undatedEntriesSkippedCount) && cov.undatedEntriesSkippedCount >= 0
+        ? { undatedEntriesSkippedCount: cov.undatedEntriesSkippedCount }
+        : {}),
+      ...(typeof cov.invalidDateEntriesSkippedCount === 'number' && Number.isInteger(cov.invalidDateEntriesSkippedCount) && cov.invalidDateEntriesSkippedCount >= 0
+        ? { invalidDateEntriesSkippedCount: cov.invalidDateEntriesSkippedCount }
+        : {}),
     };
   }
 

@@ -19,6 +19,8 @@ import {
   buildChildSleepContext,
   validateAdaptiveReviewPayload,
 } from "./sleepContextService.ts";
+import type { MedicalSafetyGateResult, TrackedMedicalConcern } from "../utils/medicalSafetyGate.ts";
+import type { MedicalPreScreenResult } from "../utils/adaptiveSafety.ts";
 
 export interface AdaptiveCoachGenerationResult {
   review: AdaptiveSleepReviewOutput;
@@ -389,7 +391,60 @@ async function defaultGeminiJsonCaller({
   return (response.text ?? "").trim();
 }
 
+function serializeConcernForFingerprint(f: TrackedMedicalConcern) {
+  return {
+    signalKey: f.signalKey,
+    severity: f.severity,
+    status: f.status,
+    firstObservedDate: f.firstObservedDate ?? null,
+    latestObservedDate: f.latestObservedDate ?? null,
+    latestStatusUpdateDate: f.latestStatusUpdateDate ?? null,
+    recurredAfterResolution: f.recurredAfterResolution,
+    ambiguityNote: f.ambiguityNote ?? null,
+    parentReportedResolution: f.parentReportedResolution
+      ? {
+          reportedAt: f.parentReportedResolution.reportedAt,
+          summary: f.parentReportedResolution.summary,
+          clinicianAssessmentReported: f.parentReportedResolution.clinicianAssessmentReported,
+          clinicianClearanceReported: f.parentReportedResolution.clinicianClearanceReported,
+        }
+      : null,
+    sourceReferences: f.sourceReferences.map(
+      (r) =>
+        `${r.sourceType}|${r.sourceId || ""}|${r.field}|${r.observedDate || ""}|${r.evidenceTrust}|${r.excerpt}`
+    ),
+  };
+}
+
+export function buildSafetyCacheFingerprint(
+  safetyGate: MedicalSafetyGateResult,
+  missingInformation: string[],
+  medicalPreScreen: MedicalPreScreenResult
+) {
+  return {
+    recommendedAction: safetyGate.recommendedAction,
+    hasUrgentRedFlag: safetyGate.hasUrgentRedFlag,
+    hasNonUrgentMedicalConcern: safetyGate.hasNonUrgentMedicalConcern,
+    unattributedEscalation: safetyGate.unattributedEscalation,
+    unresolvedFlags: safetyGate.unresolvedFlags.map(serializeConcernForFingerprint),
+    reportedStoppedWithoutClearanceFlags: safetyGate.reportedStoppedWithoutClearanceFlags.map(
+      serializeConcernForFingerprint
+    ),
+    reportedResolvedFlags: safetyGate.reportedResolvedFlags.map(serializeConcernForFingerprint),
+    coverageSummary: safetyGate.coverageSummary,
+    missingInformation,
+    matchedSignals: medicalPreScreen.matchedSignals,
+    safetyFlags: medicalPreScreen.safetyFlags,
+  };
+}
+
 function buildCacheKey(uid: string, ctx: NormalizedChildSleepContext, analysisWindow: string): string {
+  const safetyFingerprint = buildSafetyCacheFingerprint(
+    ctx.safetyGate,
+    ctx.missingInformation,
+    ctx.medicalPreScreen
+  );
+
   const hash = crypto
     .createHash("sha256")
     .update(
@@ -400,12 +455,14 @@ function buildCacheKey(uid: string, ctx: NormalizedChildSleepContext, analysisWi
         latestAssessment: ctx.latestAssessmentSummary,
         previousPlans: ctx.previousPlansSummary,
         previousReview: ctx.previousReviewSummary,
+        olderLogsSummary: ctx.olderLogsSummary,
         logs: ctx.recentLogsDetailed,
         recs: ctx.recommendationsContext,
         concerns: ctx.parentConcerns,
         last7: ctx.patterns.last7Days,
         last14: ctx.patterns.last14Days,
         last30: ctx.patterns.last30Days,
+        safetyFingerprint,
       })
     )
     .digest("hex")

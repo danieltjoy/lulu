@@ -4,8 +4,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  KNOWN_MEDICAL_SIGNAL_KEYS,
   sanitizePromptText,
   sanitizeLivingContext,
+  validateLivingContext,
   validateSleepPlanPayload,
   getPronounDirective,
   parseSleepReport,
@@ -48,6 +50,7 @@ import {
   classifyClauseMatchesForRule,
   containsUnsafeSleepAdvice,
   MEDICAL_SIGNAL_RULE_MAP,
+  MEDICAL_SIGNAL_RULES,
   screenInputForMedicalRedFlags,
   validateAndSanitizeAdaptiveReviewJson,
   validateRecommendationStatusTransition,
@@ -58,6 +61,7 @@ import {
   buildAdaptiveReviewSafetyInput,
   buildGenerateSleepPlanSafetyInput,
   buildHistoricalSafetyDigest,
+  collectHistoricalSafetyExtraEntries,
   composeLevel2ValidatedMarkdown,
   evaluateMedicalSafetyGate,
   isLevel1EscalationNotice,
@@ -65,11 +69,13 @@ import {
   LEVEL2_CONSULT_HEADING,
   MAX_HISTORICAL_DIGEST_ENTRIES,
   MedicalSafetyGateInput,
+  MedicalSafetyGateResult,
   UNATTRIBUTED_ESCALATION_SIGNAL_KEY,
   validateHistoricalSafetyDigest,
 } from '../src/utils/medicalSafetyGate.ts';
 import {
   buildAdaptiveCoachPrompts,
+  buildSafetyCacheFingerprint,
   generateAdaptiveSleepReview,
 } from '../src/services/adaptiveSleepCoachService.ts';
 import {
@@ -5520,7 +5526,10 @@ describe('F-06 Phase A: Shared Medical Safety Gate', () => {
     const panelSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SleepProgressReviewPanel.tsx'), 'utf8');
     const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
 
-    assert.match(dashSrc, /setParentFocus\(''\);\s*\n\s*if \(!user \|\| !activeProfileId\)/);
+    assert.match(
+      dashSrc,
+      /setLogs\(\[\]\);\s*\n\s*setLogsOwnerProfileId\(null\);\s*\n\s*setLogsCursor\(null\);\s*\n\s*setHasMoreLogs\(false\);\s*\n\s*setRecommendations\(\[\]\);\s*\n\s*setReviews\(\[\]\);\s*\n\s*if \(!user \|\| !activeProfileId\)/
+    );
     assert.match(panelSrc, /setParentConcerns\(''\);/);
     assert.match(dashSrc, /if \(isLevel1EscalationNotice\(finalText\) \|\| containsUnsafeSleepAdvice\(finalText\)\)\s*\{\s*setAdaptivePlanId\(null\);\s*return;\s*\}/);
 
@@ -5546,6 +5555,1290 @@ describe('F-06 Phase A: Shared Medical Safety Gate', () => {
     assert.equal(invalidDateGate.safetyFlags.length <= 12, true);
   });
 });
+
+describe('F-06 Phase B1: Targeted Safety Remediation', () => {
+  const fixedOpts = {
+    referenceDate: '2026-12-19',
+    timezone: 'UTC',
+    evaluatedAtIso: '2026-12-19T17:00:00.000Z',
+  };
+
+  it('P0: Level 2 cache invalidates when older-log or historicalSafetyDigest medical concern changes', async () => {
+    const recent14 = Array.from({ length: 14 }, (_, i) => ({
+      id: `b1-r-${i}`,
+      userId: 'uid-b1',
+      profileId: 'child-b1',
+      date: shiftDateString('2026-12-19', -(13 - i)),
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      nightWakingsCount: 1,
+      parentNotes: 'Quiet night',
+    }));
+
+    const olderClean = {
+      id: 'b1-old-0',
+      userId: 'uid-b1',
+      profileId: 'child-b1',
+      date: '2026-11-15',
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      nightWakingsCount: 1,
+      parentNotes: 'Normal bedtime routine',
+    };
+
+    const olderConsult = {
+      ...olderClean,
+      parentNotes: 'Had loud snoring every night',
+    };
+
+    const baseProfile = {
+      id: 'child-b1',
+      userId: 'uid-b1',
+      toddlerName: 'B1Kid',
+      ageMonths: 24,
+      gender: 'neutral' as const,
+      timezone: 'UTC',
+      baselineWakeTime: '07:00',
+      baselineBedtime: '20:00',
+      preferredStyle: 'Gentle',
+    };
+
+    let callCount = 0;
+    const fakeCaller = async () => {
+      callCount += 1;
+      return JSON.stringify({
+        coachMode: 'adjust',
+        childContextSummary: 'Steady routine with minor wakings.',
+        analysisPeriod: 'last_7_days',
+        dataQuality: { recordsAnalysed: 7, sufficientData: true, limitations: [] },
+        progressSummary: { improvements: [], unchangedAreas: [], areasNeedingAttention: [] },
+        previousRecommendationsReview: [],
+        newRecommendations: [],
+        parentActionPlan: [],
+        followUpQuestions: [],
+        whatToRecordNext: ['Log bedtime time'],
+        safetyFlags: [],
+        nextReviewSuggested: 'In 7 days',
+      });
+    };
+
+    const first = await generateAdaptiveSleepReview(
+      'uid-b1',
+      {
+        profile: baseProfile,
+        logs: [olderClean, ...recent14],
+        recommendations: [],
+        analysisWindow: 'last_7_days',
+        safetyCoverage: {
+          clientLogsScannedCount: 15,
+          oldestScannedDate: '2026-11-15',
+          hasMoreUnfetchedLogs: false,
+        },
+      },
+      { caller: fakeCaller }
+    );
+    assert.equal(first.cached, false);
+    assert.equal(first.context.safetyGate.hasNonUrgentMedicalConcern, false);
+    assert.equal(first.review.safetyFlags.length, 0);
+    assert.equal(callCount, 1);
+
+    // Same recent 14 logs, NEW Level 2 concern introduced only in older log #0
+    const second = await generateAdaptiveSleepReview(
+      'uid-b1',
+      {
+        profile: baseProfile,
+        logs: [olderConsult, ...recent14],
+        recommendations: [],
+        analysisWindow: 'last_7_days',
+        safetyCoverage: {
+          clientLogsScannedCount: 15,
+          oldestScannedDate: '2026-11-15',
+          hasMoreUnfetchedLogs: false,
+        },
+      },
+      { caller: fakeCaller }
+    );
+    assert.equal(second.cached, false);
+    assert.equal(second.context.safetyGate.hasNonUrgentMedicalConcern, true);
+    assert.equal(second.review.safetyFlags.some((f) => f.severity === 'pediatrician_consult'), true);
+    assert.equal(callCount, 2);
+
+    // Repeat identical flagged payload -> safely hits cache while preserving safetyFlags
+    const secondRepeat = await generateAdaptiveSleepReview(
+      'uid-b1',
+      {
+        profile: baseProfile,
+        logs: [olderConsult, ...recent14],
+        recommendations: [],
+        analysisWindow: 'last_7_days',
+        safetyCoverage: {
+          clientLogsScannedCount: 15,
+          oldestScannedDate: '2026-11-15',
+          hasMoreUnfetchedLogs: false,
+        },
+      },
+      { caller: fakeCaller }
+    );
+    assert.equal(secondRepeat.cached, true);
+    assert.equal(secondRepeat.review.safetyFlags.some((f) => f.severity === 'pediatrician_consult'), true);
+    assert.equal(callCount, 2);
+
+    // Adding an unverified historicalSafetyDigest entry must also bypass stale cache
+    const third = await generateAdaptiveSleepReview(
+      'uid-b1',
+      {
+        profile: baseProfile,
+        logs: [olderClean, ...recent14],
+        recommendations: [],
+        analysisWindow: 'last_7_days',
+        historicalSafetyDigest: [
+          {
+            sourceType: 'sleep_log',
+            sourceId: 'older-digest-1',
+            field: 'parentNotes',
+            observedDate: '2026-09-10',
+            signalKey: 'consult_noisy_breathing',
+            severity: 'pediatrician_consult',
+            excerpt: 'loud snoring every night',
+          },
+        ],
+        safetyCoverage: {
+          clientLogsScannedCount: 15,
+          oldestScannedDate: '2026-09-10',
+          hasMoreUnfetchedLogs: true,
+        },
+      },
+      { caller: fakeCaller }
+    );
+    assert.equal(third.cached, false);
+    assert.equal(third.context.safetyGate.hasNonUrgentMedicalConcern, true);
+    assert.equal(third.review.safetyFlags.some((f) => f.severity === 'pediatrician_consult'), true);
+    assert.equal(callCount, 3);
+  });
+
+  it('P1: clears child-scoped logs on profile switch, guards stale async responses, and blocks actions while loadingLogs', () => {
+    const dashSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/Dashboard.tsx'), 'utf8');
+    const panelSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SleepProgressReviewPanel.tsx'), 'utf8');
+
+    // Dashboard tracks active profile via ref and clears child state + owner tracking unconditionally
+    assert.match(dashSrc, /latestProfileIdRef\.current = activeProfileId;/);
+    assert.match(dashSrc, /logsOwnerProfileIdRef\.current = null;\s*\n\s*logsCursorRef\.current = null;\s*\n\s*setLogs\(\[\]\);\s*\n\s*setLogsOwnerProfileId\(null\);\s*\n\s*setLogsCursor\(null\);\s*\n\s*setHasMoreLogs\(false\);\s*\n\s*setRecommendations\(\[\]\);\s*\n\s*setReviews\(\[\]\);\s*\n\s*if \(!user \|\| !activeProfileId\)/);
+    assert.match(dashSrc, /if \(cancelled \|\| latestProfileIdRef\.current !== targetProfileId\) return;/);
+    assert.match(dashSrc, /if \(latestProfileIdRef\.current !== targetProfileId\) return;/);
+
+    // Defensive ownership-gated filtering prevents legacy logs without profileId from flashing across children
+    assert.match(dashSrc, /const activeChildLogs = useMemo\(\(\) => \{\s*\n\s*if \(!activeProfileId \|\| logsOwnerProfileId !== activeProfileId\) \{\s*\n\s*return \[\];\s*\n\s*\}\s*\n\s*return logs\.filter\(\(l\) => !l\.profileId \|\| l\.profileId === activeProfileId\);/);
+    assert.match(dashSrc, /<SleepProgressReviewPanel[\s\S]*?logs=\{activeChildLogs\}[\s\S]*?loadingLogs=\{loadingLogs \|\| !logsBelongToActiveProfile\}/);
+    assert.match(dashSrc, /buildHistoricalSafetyDigest\(activeChildLogs,/);
+
+    // Both actions blocked & disabled while loadingLogs is true or logs are unowned
+    assert.match(dashSrc, /adaptiveInFlightRef\.current \|\|\s*\n\s*loadingLogs \|\|\s*\n\s*logsOwnerProfileId !== activeProfileId/);
+    assert.match(dashSrc, /disabled=\{\s*\n\s*generatingAdaptive \|\|\s*\n\s*loadingLogs \|\|\s*\n\s*!logsBelongToActiveProfile \|\|\s*\n\s*activeChildLogs\.length === 0/);
+    assert.match(panelSrc, /if \(!profile\.id \|\| inFlightRef\.current \|\| loadingLogs\) return;/);
+    assert.match(panelSrc, /disabled=\{loading \|\| loadingLogs\}/);
+    assert.match(panelSrc, /const scopedLogs = useMemo\(\s*\(\) => logs\.filter\(\(l\) => !l\.profileId \|\| l\.profileId === profile\.id\)/);
+
+    // Pure legacy-log simulation: after synchronous reset on switch A -> B, Child A's legacy log (no profileId) is gone
+    const childALogs = [
+      { id: 'legacy-a', date: '2026-12-18', parentNotes: 'Had breathing pauses' }, // missing profileId
+      { id: 'tagged-a', profileId: 'child-a', date: '2026-12-17' },
+    ];
+    const filterForActive = (items: typeof childALogs, activeId: string) =>
+      items.filter((l) => !l.profileId || l.profileId === activeId);
+    assert.equal(filterForActive(childALogs, 'child-a').length, 2);
+    assert.equal(filterForActive(childALogs, 'child-b').some((l) => l.id === 'tagged-a'), false);
+    const logsAfterSwitchReset: typeof childALogs = [];
+    assert.equal(filterForActive(logsAfterSwitchReset, 'child-b').length, 0);
+  });
+
+  it('P1: screens unclipped livingContext.previousAssessmentSummary and recentObservations past char 600', () => {
+    const padding = 'Typical bedtime routine with calm story time. '.repeat(14); // > 630 chars
+    assert.equal(padding.length > 600, true);
+    assert.equal(padding.length < 1100, true);
+
+    const payload = {
+      motherName: 'Alex',
+      toddlerName: 'Milo',
+      gender: 'boy',
+      age: 24,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      naps: 1,
+      napStart: '13:00',
+      napEnd: '14:30',
+      nightWakings: 1,
+      wakeDuration: '10 minutes',
+      resettleMethod: 'Quiet patting',
+      problem: 'Frequent early waking',
+      emotionalState: 'Tired',
+      parentStyle: 'Gentle',
+      livingContext: {
+        profileId: 'child-1',
+        timezone: 'UTC',
+        previousAssessmentSummary: `${padding} Observed frequent breathing pauses during sleep.`,
+        recentObservations: `${padding} Loud snoring every night.`,
+      },
+    };
+
+    const validated = validateSleepPlanPayload(payload);
+    assert.equal(validated.ok, true);
+    if (!validated.ok) return;
+
+    // Prompt-facing livingContext MUST stay capped at 600 chars
+    assert.equal((validated.livingContext?.previousAssessmentSummary || '').length <= 600, true);
+    assert.equal((validated.livingContext?.recentObservations || '').length <= 600, true);
+    assert.equal((validated.livingContext?.previousAssessmentSummary || '').includes('breathing pauses'), false);
+    assert.equal((validated.livingContext?.recentObservations || '').includes('snoring'), false);
+
+    // Truncated fields are recorded explicitly
+    assert.equal(validated.rawSafetyFields?.truncatedFields.includes('livingContext.previousAssessmentSummary'), true);
+    assert.equal(validated.rawSafetyFields?.truncatedFields.includes('livingContext.recentObservations'), true);
+
+    // Safety gate MUST still detect BOTH keywords past char 600
+    const gate = evaluateMedicalSafetyGate(
+      buildGenerateSleepPlanSafetyInput({
+        inputs: validated.data,
+        rawSafetyFields: validated.rawSafetyFields,
+        livingContext: validated.livingContext,
+      }),
+      fixedOpts
+    );
+    assert.equal(gate.hasUrgentRedFlag, true);
+    assert.equal(gate.unresolvedFlags.some((f) => f.signalKey === 'urgent_breathing_pauses'), true);
+    assert.equal(gate.unresolvedFlags.some((f) => f.signalKey === 'consult_noisy_breathing'), true);
+    assert.equal(gate.missingInformation.some((m) => m.includes('livingContext.previousAssessmentSummary')), true);
+    assert.equal(gate.missingInformation.some((m) => m.includes('livingContext.recentObservations')), true);
+  });
+
+  it('P1: reports undated and invalid-date safety evidence skipped from buildHistoricalSafetyDigest without inventing dates', () => {
+    const { digest, coverage } = buildHistoricalSafetyDigest(
+      [
+        { id: 'l-valid', date: '2026-10-15', parentNotes: 'Had loud snoring every night.' },
+        { id: 'l-invalid', date: '2026-02-31', parentNotes: 'Observed breathing pauses.' },
+        { id: 'l-calm-undated', date: '', parentNotes: 'Slept quietly all night.' },
+      ],
+      {
+        hasMoreUnfetchedLogs: false,
+        extraEntries: [
+          {
+            sourceType: 'initial_assessment',
+            sourceId: 'a-undated',
+            field: 'problem',
+            text: 'Frequent breathing pauses during naps.',
+          },
+          {
+            sourceType: 'recommendation',
+            sourceId: 'r-invalid',
+            field: 'parentComment',
+            observedDate: 'not-a-date',
+            text: 'Severe lethargy all morning.',
+          },
+        ],
+      }
+    );
+
+    // Only the genuinely valid dated signal enters the strict YYYY-MM-DD digest
+    assert.equal(digest.length, 1);
+    assert.equal(digest[0].observedDate, '2026-10-15');
+    assert.equal(digest[0].signalKey, 'consult_noisy_breathing');
+    assert.equal(coverage.undatedEntriesSkippedCount, 1);
+    assert.equal(coverage.invalidDateEntriesSkippedCount, 2);
+
+    // Gate surfaces explicit missingInformation notes without claiming fabricated dates
+    const gate = evaluateMedicalSafetyGate(
+      {
+        toddlerName: 'Milo',
+        entries: [],
+        priorEscalations: [],
+        historicalSafetyDigest: digest,
+        coverage: {
+          rawLogsScreenedCount: 0,
+          clientDigestLogsScannedCount: coverage.clientLogsScannedCount,
+          oldestScannedDate: coverage.oldestScannedDate,
+          hasMoreUnfetchedLogs: coverage.hasMoreUnfetchedLogs ?? 'unknown',
+          undatedEntriesSkippedCount: coverage.undatedEntriesSkippedCount,
+          invalidDateEntriesSkippedCount: coverage.invalidDateEntriesSkippedCount,
+        },
+      },
+      fixedOpts
+    );
+    assert.equal(gate.missingInformation.some((m) => m.includes('1 historical safety-relevant note(s) lacked a date')), true);
+    assert.equal(gate.missingInformation.some((m) => m.includes('2 historical safety-relevant note(s) had an invalid calendar date')), true);
+  });
+
+  it('P2: rejects unknown historicalSafetyDigest signalKey uniformly across all three endpoint validators', () => {
+    // Keep shared KNOWN_MEDICAL_SIGNAL_KEYS in sync with authoritative MEDICAL_SIGNAL_RULES
+    assert.deepEqual(
+      Array.from(KNOWN_MEDICAL_SIGNAL_KEYS).sort(),
+      MEDICAL_SIGNAL_RULES.map((r) => r.signalKey).sort()
+    );
+
+    const badDigest = [
+      {
+        sourceType: 'sleep_log' as const,
+        sourceId: 'l-1',
+        field: 'parentNotes',
+        observedDate: '2026-10-15',
+        signalKey: 'nonexistent_signal_key',
+        severity: 'urgent_medical' as const,
+        excerpt: 'Breathing pauses',
+      },
+    ];
+
+    // 1. /api/generateSleepPlan (validateLivingContext & validateSleepPlanPayload)
+    const livingRes = validateLivingContext({
+      profileId: 'child-1',
+      timezone: 'UTC',
+      historicalSafetyDigest: badDigest,
+    });
+    assert.equal(livingRes.ok, false);
+    if (!livingRes.ok) {
+      assert.match(livingRes.error, /signalKey is unknown/);
+    }
+
+    // 2. /api/adaptiveCheckIn
+    const checkInRes = validateAdaptiveCheckInPayload(
+      {
+        profile: {
+          id: 'child-1',
+          userId: 'uid-1',
+          toddlerName: 'Milo',
+          ageMonths: 24,
+          gender: 'boy',
+          timezone: 'UTC',
+          baselineWakeTime: '07:00',
+          baselineBedtime: '20:00',
+        },
+        logs: [
+          {
+            id: 'l-1',
+            userId: 'uid-1',
+            profileId: 'child-1',
+            date: '2026-12-18',
+            wakeTime: '07:00',
+            bedtime: '20:00',
+            nightWakingsCount: 1,
+          },
+        ],
+        historicalSafetyDigest: badDigest,
+      },
+      'uid-1'
+    );
+    assert.equal(checkInRes.ok, false);
+    if (!checkInRes.ok) {
+      assert.equal(checkInRes.status, 400);
+      assert.match(checkInRes.error, /signalKey is unknown/);
+    }
+
+    // 3. /api/adaptiveReview (validateAdaptiveReviewPayload -> validateHistoricalSafetyDigest)
+    const reviewRes = validateAdaptiveReviewPayload(
+      {
+        profile: {
+          id: 'child-1',
+          userId: 'uid-1',
+          toddlerName: 'Milo',
+          ageMonths: 24,
+          gender: 'boy',
+          timezone: 'UTC',
+          baselineWakeTime: '07:00',
+          baselineBedtime: '20:00',
+        },
+        logs: [],
+        recommendations: [],
+        historicalSafetyDigest: badDigest,
+      },
+      'uid-1'
+    );
+    assert.equal(reviewRes.ok, false);
+    if (!reviewRes.ok) {
+      assert.equal(reviewRes.status, 400);
+      assert.match(reviewRes.error, /signalKey is unknown/);
+    }
+  });
+});
+
+describe('F-06 Phase B1.1: Remaining Safety Gaps Remediation', () => {
+  const fixedOpts = {
+    referenceDate: '2026-12-19',
+    timezone: 'UTC',
+    evaluatedAtIso: '2026-12-19T17:00:00.000Z',
+  };
+
+  function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function loadBundledDashboardHarness() {
+    const esbuild = await import('esbuild');
+    const mockStateKey = '__B11_DASHBOARD_MOCK__';
+
+    const virtualModules: Record<string, string> = {
+      'virtual:firebase': `
+        export const auth = {
+          currentUser: {
+            uid: 'uid-b11',
+            getIdToken: async () => 'mock-token',
+          },
+        };
+        export const db = {};
+      `,
+      'virtual:useAuth': `
+        const STABLE_USER = { uid: 'uid-b11', displayName: 'Jordan', email: 'jordan@example.com' };
+        const STABLE_LOGOUT = async () => {};
+        const STABLE_AUTH = {
+          user: STABLE_USER,
+          loading: false,
+          logout: STABLE_LOGOUT,
+        };
+        export function useAuth() {
+          return STABLE_AUTH;
+        }
+      `,
+      'virtual:router': `
+        import React from 'react';
+        const STABLE_NAVIGATE = () => {};
+        export function Link({ to, children, ...rest }) {
+          return React.createElement('a', { href: to, ...rest }, children);
+        }
+        export function useNavigate() {
+          return STABLE_NAVIGATE;
+        }
+      `,
+      'virtual:markdown': `
+        import React from 'react';
+        export default function ReactMarkdown({ children }) {
+          return React.createElement('div', null, children);
+        }
+      `,
+      'virtual:remark': `export default function remarkGfm() {}`,
+      'virtual:sleepProfileService': `
+        const state = () => globalThis.${mockStateKey};
+        export async function upsertUserAccount() {
+          return { userId: 'uid-b11', timezone: 'UTC' };
+        }
+        export async function fetchChildProfiles() { return state().profiles; }
+        export async function fetchUserPlans() { return state().plans; }
+        export async function fetchUserAssessments() { return state().assessments; }
+        export async function fetchSleepLogsPage(uid, profileId, opts) {
+          return state().fetchSleepLogsPage(uid, profileId, opts);
+        }
+        export async function removeSleepLog(profileId, logId) {
+          return state().removeSleepLog(profileId, logId);
+        }
+        export async function addSleepLog() { return 'new-log'; }
+        export async function updateSleepLog(_u, _p, id) { return id; }
+        export async function updateChildProfile() {}
+        export async function archiveChildProfile() {}
+        export async function assignLegacyPlanToChild() {}
+        export async function createChildProfile() { return 'child-new'; }
+        export async function deleteChildProfileCascade() {}
+        export async function saveAdaptivePlan() { return { planId: 'plan-new', sleepScore: 70 }; }
+        export async function updateUserTimezone() {}
+        export function buildLivingContextForChild() { return {}; }
+      `,
+      'virtual:adaptiveReviewService': `
+        const state = () => globalThis.${mockStateKey};
+        export async function fetchRecommendationHistory(uid, profileId) {
+          return state().recommendationsByProfile[profileId] || [];
+        }
+        export async function fetchSleepReviews(uid, profileId) {
+          return state().reviewsByProfile[profileId] || [];
+        }
+        export async function saveSleepReviewAndRecommendations() {
+          return { reviewId: 'rev-saved', createdRecommendationIds: [] };
+        }
+        export async function updateRecommendationTracking() {}
+        export async function upsertDailyCheckInLog() { return 'checkin-saved'; }
+      `,
+      'virtual:geminiService': `
+        const state = () => globalThis.${mockStateKey};
+        export async function generateAdaptiveCheckIn(token, payload) {
+          state().capturedCheckInPayloads.push(payload);
+          return '# Important Medical Safety Notice for ' + payload.profile.toddlerName;
+        }
+        export async function requestAdaptiveSleepReview(token, payload) {
+          state().capturedReviewPayloads.push(payload);
+          return {
+            review: {
+              coachMode: 'escalate',
+              childContextSummary: 'Escalated for review.',
+              analysisPeriod: 'last_7_days',
+              dataQuality: { recordsAnalysed: payload.logs.length, sufficientData: false, limitations: [] },
+              progressSummary: { improvements: [], unchangedAreas: [], areasNeedingAttention: [] },
+              previousRecommendationsReview: [],
+              newRecommendations: [],
+              parentActionPlan: [],
+              followUpQuestions: [],
+              whatToRecordNext: [],
+              safetyFlags: [],
+              nextReviewSuggested: 'After clinician review',
+            },
+            patternSummary: { last7Days: { recordsAnalysed: 0 } },
+          };
+        }
+      `,
+    };
+
+    const result = await esbuild.build({
+      entryPoints: [path.join(process.cwd(), 'src/components/Dashboard.tsx')],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'node',
+      jsx: 'automatic',
+      external: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'lucide-react'],
+      plugins: [
+        {
+          name: 'mock-b11-externals',
+          setup(build) {
+            build.onResolve({ filter: /^\.\.\/firebase$/ }, () => ({ path: 'virtual:firebase', namespace: 'mock' }));
+            build.onResolve({ filter: /^\.\.\/hooks\/useAuth$/ }, () => ({ path: 'virtual:useAuth', namespace: 'mock' }));
+            build.onResolve({ filter: /^react-router-dom$/ }, () => ({ path: 'virtual:router', namespace: 'mock' }));
+            build.onResolve({ filter: /^react-markdown$/ }, () => ({ path: 'virtual:markdown', namespace: 'mock' }));
+            build.onResolve({ filter: /^remark-gfm$/ }, () => ({ path: 'virtual:remark', namespace: 'mock' }));
+            build.onResolve({ filter: /^\.\.\/services\/sleepProfileService$/ }, () => ({ path: 'virtual:sleepProfileService', namespace: 'mock' }));
+            build.onResolve({ filter: /^\.\.\/services\/adaptiveReviewService$/ }, () => ({ path: 'virtual:adaptiveReviewService', namespace: 'mock' }));
+            build.onResolve({ filter: /^\.\.\/services\/geminiService$/ }, () => ({ path: 'virtual:geminiService', namespace: 'mock' }));
+            build.onLoad({ filter: /.*/, namespace: 'mock' }, (args) => ({
+              contents: virtualModules[args.path],
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+
+    const code = result.outputFiles[0].text;
+    const mod = { exports: {} as Record<string, any> };
+    const req = (await import('node:module')).createRequire(import.meta.url);
+    const fn = new Function('exports', 'require', 'module', code);
+    fn(mod.exports, req, mod);
+    return { Dashboard: mod.exports.default, mockStateKey };
+  }
+
+  async function loadBundledBuildLivingContext() {
+    const esbuild = await import('esbuild');
+    const result = await esbuild.build({
+      entryPoints: [path.join(process.cwd(), 'src/services/sleepProfileService.ts')],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'node',
+      external: ['firebase/firestore', 'firebase/auth'],
+      plugins: [
+        {
+          name: 'mock-firebase-only',
+          setup(build) {
+            build.onResolve({ filter: /^\.\.\/firebase$/ }, () => ({ path: 'virtual:fb', namespace: 'mock' }));
+            build.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({
+              contents: 'export const db = {}; export const auth = {};',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const code = result.outputFiles[0].text;
+    const mod = { exports: {} as Record<string, any> };
+    const req = (await import('node:module')).createRequire(import.meta.url);
+    const fn = new Function('exports', 'require', 'module', code);
+    fn(mod.exports, req, mod);
+    return mod.exports.buildLivingContextForChild as typeof import('../src/services/sleepProfileService').buildLivingContextForChild;
+  }
+
+  it('P0: mounted Dashboard prevents Child A legacy logs (missing profileId) from ever appearing in Child B during switch/loading and guards delete across switch', async () => {
+    const { JSDOM } = await import('jsdom');
+    const React = await import('react');
+    const ReactDOMClient = await import('react-dom/client');
+
+    const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+      url: 'https://example.test/dashboard',
+    });
+    const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const prevGlobals = {
+      window: (globalThis as any).window,
+      document: (globalThis as any).document,
+      HTMLElement: (globalThis as any).HTMLElement,
+      Element: (globalThis as any).Element,
+      Node: (globalThis as any).Node,
+      MutationObserver: (globalThis as any).MutationObserver,
+      IS_REACT_ACT_ENVIRONMENT: (globalThis as any).IS_REACT_ACT_ENVIRONMENT,
+    };
+
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Element: dom.window.Element,
+      Node: dom.window.Node,
+      MutationObserver: dom.window.MutationObserver,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: dom.window.navigator,
+      configurable: true,
+      writable: true,
+    });
+    if (!(dom.window as any).matchMedia) {
+      (dom.window as any).matchMedia = () => ({ matches: false, addListener() {}, removeListener() {} });
+    }
+
+    const { Dashboard, mockStateKey } = await loadBundledDashboardHarness();
+    const childBDeferred = createDeferred<{ logs: any[]; lastDoc: any; hasMore: boolean }>();
+    const deleteDeferred = createDeferred<void>();
+
+    const mockState = {
+      profiles: [
+        {
+          id: 'child-a',
+          userId: 'uid-b11',
+          toddlerName: 'Maya',
+          ageMonths: 24,
+          gender: 'girl',
+          timezone: 'UTC',
+          status: 'active',
+          baselineWakeTime: '07:00',
+          baselineBedtime: '20:00',
+        },
+        {
+          id: 'child-b',
+          userId: 'uid-b11',
+          toddlerName: 'Leo',
+          ageMonths: 28,
+          gender: 'boy',
+          timezone: 'UTC',
+          status: 'active',
+          baselineWakeTime: '06:45',
+          baselineBedtime: '19:45',
+        },
+      ],
+      plans: [],
+      assessments: [
+        {
+          id: 'assm-b-latest',
+          profileId: 'child-b',
+          source: 'child_reassessment',
+          problem: 'Short naps',
+          resettleMethod: 'Patting',
+          emotionalState: 'Tired and worried',
+          createdAt: '2026-12-10T10:00:00.000Z',
+        },
+        {
+          id: 'assm-b-init',
+          profileId: 'child-b',
+          source: 'initial_assessment',
+          problem: 'Early waking',
+          resettleMethod: 'Rocking',
+          emotionalState: 'Panicked after seeing blue lips during a nap',
+          createdAt: '2026-09-01T10:00:00.000Z',
+        },
+      ],
+      recommendationsByProfile: {
+        'child-a': [],
+        'child-b': [
+          {
+            id: 'rec-b-completed',
+            userId: 'uid-b11',
+            profileId: 'child-b',
+            title: 'Earlier bedtime',
+            description: 'Move bedtime earlier by 15 minutes',
+            status: 'completed',
+            parentComment: 'We finished this week but still heard loud snoring every night.',
+            reviewDate: '2026-10-15',
+          },
+        ],
+      },
+      reviewsByProfile: {
+        'child-a': [],
+        'child-b': [
+          {
+            id: 'rev-b-latest',
+            userId: 'uid-b11',
+            profileId: 'child-b',
+            coachMode: 'adjust',
+            analysisPeriod: 'last_7_days',
+            dataQuality: { recordsAnalysed: 1, sufficientData: false, limitations: [] },
+            childContextSummary: 'Steady routine.',
+            progressSummary: { improvements: [], unchangedAreas: [], areasNeedingAttention: [] },
+            previousRecommendationsReview: [],
+            newRecommendations: [],
+            parentActionPlan: [],
+            followUpQuestions: [],
+            whatToRecordNext: [],
+            safetyFlags: [],
+            nextReviewSuggested: 'In 7 days',
+            createdAt: '2026-12-12T10:00:00.000Z',
+          },
+          {
+            id: 'rev-b-older',
+            userId: 'uid-b11',
+            profileId: 'child-b',
+            coachMode: 'adjust',
+            analysisPeriod: 'last_7_days',
+            dataQuality: { recordsAnalysed: 1, sufficientData: false, limitations: [] },
+            childContextSummary: 'Earlier check showed ongoing restlessness.',
+            progressSummary: {
+              improvements: [],
+              unchangedAreas: [],
+              areasNeedingAttention: ['Parent reported breathing pauses during night waking'],
+            },
+            previousRecommendationsReview: [],
+            newRecommendations: [],
+            parentActionPlan: [],
+            followUpQuestions: [],
+            whatToRecordNext: [],
+            safetyFlags: [],
+            nextReviewSuggested: 'In 5 days',
+            createdAt: '2026-11-01T10:00:00.000Z',
+          },
+        ],
+      },
+      capturedCheckInPayloads: [] as any[],
+      capturedReviewPayloads: [] as any[],
+      fetchSleepLogsPage: async (_uid: string, profileId: string) => {
+        if (profileId === 'child-a') {
+          return {
+            logs: [
+              {
+                id: 'shared-id-legacy',
+                userId: 'uid-b11',
+                // Deliberately missing profileId to test legacy log isolation!
+                date: '2026-12-18',
+                wakeTime: '07:00',
+                bedtime: '20:00',
+                nightWakingsCount: 1,
+                parentNotes: 'LEGACY_CHILD_A_BREATHING_PAUSES_NOTE',
+              },
+            ],
+            lastDoc: null,
+            hasMore: false,
+          };
+        }
+        return childBDeferred.promise;
+      },
+      removeSleepLog: async () => deleteDeferred.promise,
+    };
+    (globalThis as any)[mockStateKey] = mockState;
+
+    const container = dom.window.document.getElementById('root')!;
+    const root = ReactDOMClient.createRoot(container);
+
+    const leakSnapshots: string[] = [];
+    let childBLogsResolved = false;
+    const observer = new dom.window.MutationObserver(() => {
+      const txt = container.textContent || '';
+      const activeChildTab = Array.from(container.querySelectorAll('button[role="tab"]')).find(
+        (b) => b.getAttribute('aria-selected') === 'true' && (b.textContent || '').includes('·')
+      );
+      const isLeoActive = Boolean(activeChildTab && (activeChildTab.textContent || '').trim().startsWith('Leo'));
+      if (
+        isLeoActive ||
+        txt.includes('Sleep Progress Review for Leo') ||
+        txt.includes('1 logged day(s) for Leo')
+      ) {
+        if (txt.includes('LEGACY_CHILD_A_BREATHING_PAUSES_NOTE')) {
+          leakSnapshots.push('LEAK_IN_LEO_VIEW');
+        }
+        if (!childBLogsResolved && txt.includes('Sleep History (1)')) {
+          leakSnapshots.push('LEAK_IN_LEO_HISTORY_COUNT_BEFORE_RESOLVE');
+        }
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true, characterData: true });
+
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(Dashboard));
+      });
+      await React.act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Child A is loaded with 1 legacy log (missing profileId)
+      assert.match(container.textContent || '', /Sleep History \(1\)/);
+
+      // Click Sleep History tab to verify Child A's legacy log renders under Maya and trigger a pending delete
+      const historyBtnA = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Sleep History (1)')
+      );
+      assert.ok(historyBtnA, 'Sleep History button for Child A should exist');
+      await React.act(async () => {
+        historyBtnA.click();
+      });
+      assert.match(container.textContent || '', /LEGACY_CHILD_A_BREATHING_PAUSES_NOTE/);
+
+      const deleteBtn = container.querySelector('button[title="Delete log"]') as HTMLButtonElement | null;
+      if (deleteBtn) {
+        await React.act(async () => {
+          deleteBtn.click();
+        });
+      }
+
+      // Switch to Child B (Leo) while Child B's logs fetch AND Child A's delete are BOTH still pending
+      const switchToLeoBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').trim().startsWith('Leo')
+      );
+      assert.ok(switchToLeoBtn, 'Child B switcher button should exist');
+      await React.act(async () => {
+        switchToLeoBtn.click();
+      });
+
+      // IMMEDIATELY (while Child B fetch is still pending):
+      assert.match(container.textContent || '', /Sleep History \(0\)/);
+      assert.equal((container.textContent || '').includes('LEGACY_CHILD_A_BREATHING_PAUSES_NOTE'), false);
+
+      // Open Sleep Progress Review sub-view while Child B is still loading
+      const reviewTabBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Sleep Progress Review')
+      );
+      assert.ok(reviewTabBtn, 'Sleep Progress Review button should exist');
+      await React.act(async () => {
+        reviewTabBtn.click();
+      });
+      assert.match(container.textContent || '', /0 sleep record\(s\)/);
+      assert.equal((container.textContent || '').includes('LEGACY_CHILD_A_BREATHING_PAUSES_NOTE'), false);
+
+      const reviewConcernsInputLoading = container.querySelector(
+        'input[aria-label="Current parent concerns for Sleep Progress Review"]'
+      );
+      const reviewRunBtnLoading = reviewConcernsInputLoading?.parentElement?.querySelector(
+        'button'
+      ) as HTMLButtonElement | null;
+      const adaptiveBtnLoading = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Save Printable Adaptive Plan')
+      ) as HTMLButtonElement | undefined;
+      assert.ok(reviewRunBtnLoading, 'Review submit button should exist');
+      assert.ok(reviewRunBtnLoading.disabled, 'Review button must be disabled while Child B logs load');
+      assert.ok(adaptiveBtnLoading?.disabled, 'Adaptive check-in button must be disabled while Child B logs load');
+
+      // Now resolve Child B logs (reusing same ID 'shared-id-legacy' to prove late Child A delete cannot erase Child B's log!)
+      childBLogsResolved = true;
+      await React.act(async () => {
+        childBDeferred.resolve({
+          logs: [
+            {
+              id: 'shared-id-legacy',
+              userId: 'uid-b11',
+              profileId: 'child-b',
+              date: '2026-12-18',
+              wakeTime: '06:45',
+              bedtime: '19:45',
+              nightWakingsCount: 1,
+              parentNotes: 'CHILD_B_OWN_CALM_LOG',
+            },
+          ],
+          lastDoc: null,
+          hasMore: false,
+        });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Resolve Child A's stale delete AFTER Child B has loaded
+      await React.act(async () => {
+        deleteDeferred.resolve();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Child B's log MUST still be present (stale delete ignored) and zero Child A leaks ever occurred!
+      assert.match(container.textContent || '', /Sleep History \(1\)/);
+      assert.match(container.textContent || '', /1 sleep record\(s\)/);
+      assert.equal((container.textContent || '').includes('LEGACY_CHILD_A_BREATHING_PAUSES_NOTE'), false);
+      assert.deepEqual(leakSnapshots, []);
+
+      // Trigger adaptive check-in and review in mounted Dashboard & verify real outbound payloads include emotionalState, older review, and completed recommendation
+      const adaptiveBtnReady = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Save Printable Adaptive Plan')
+      ) as HTMLButtonElement;
+      const reviewConcernsInputReady = container.querySelector(
+        'input[aria-label="Current parent concerns for Sleep Progress Review"]'
+      );
+      const reviewBtnReady = reviewConcernsInputReady?.parentElement?.querySelector(
+        'button'
+      ) as HTMLButtonElement;
+
+      assert.equal(adaptiveBtnReady.disabled, false);
+      assert.equal(reviewBtnReady.disabled, false);
+
+      await React.act(async () => {
+        adaptiveBtnReady.click();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await React.act(async () => {
+        reviewBtnReady.click();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      assert.equal(mockState.capturedCheckInPayloads.length, 1);
+      const checkInPayload = mockState.capturedCheckInPayloads[0];
+      assert.equal(checkInPayload.logs[0].parentNotes, 'CHILD_B_OWN_CALM_LOG');
+      assert.equal(checkInPayload.initialAssessmentSummary.emotionalState, 'Panicked after seeing blue lips during a nap');
+      assert.equal(checkInPayload.latestAssessmentSummary.emotionalState, 'Tired and worried');
+      assert.ok(checkInPayload.historicalSafetyDigest.some((d: any) => d.sourceType === 'initial_assessment' && d.field === 'emotionalState' && d.signalKey === 'urgent_discolouration'));
+      assert.ok(checkInPayload.historicalSafetyDigest.some((d: any) => d.sourceType === 'previous_review' && d.sourceId === 'rev-b-older' && d.signalKey === 'urgent_breathing_pauses'));
+      assert.ok(checkInPayload.historicalSafetyDigest.some((d: any) => d.sourceType === 'recommendation' && d.sourceId === 'rec-b-completed' && d.signalKey === 'consult_noisy_breathing'));
+
+      assert.equal(mockState.capturedReviewPayloads.length, 1);
+      const reviewPayload = mockState.capturedReviewPayloads[0];
+      assert.equal(reviewPayload.logs[0].parentNotes, 'CHILD_B_OWN_CALM_LOG');
+      assert.ok(reviewPayload.historicalSafetyDigest.some((d: any) => d.sourceType === 'previous_review' && d.sourceId === 'rev-b-older' && d.signalKey === 'urgent_breathing_pauses'));
+      assert.ok(reviewPayload.historicalSafetyDigest.some((d: any) => d.sourceType === 'recommendation' && d.sourceId === 'rec-b-completed' && d.signalKey === 'consult_noisy_breathing'));
+    } finally {
+      observer.disconnect();
+      await React.act(async () => {
+        root.unmount();
+      });
+      delete (globalThis as any)[mockStateKey];
+      Object.assign(globalThis, prevGlobals);
+      if (prevNavigatorDesc) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+      } else {
+        delete (globalThis as any).navigator;
+      }
+      dom.window.close();
+    }
+  });
+
+  it('P1: screens emotionalState, distinct initial/latest assessments, older reviews, and completed recommendations across all 3 endpoints', async () => {
+    const buildLivingContextForChild = await loadBundledBuildLivingContext();
+    const profile = {
+      id: 'child-hist',
+      userId: 'uid-hist',
+      toddlerName: 'Milo',
+      ageMonths: 24,
+      gender: 'boy' as const,
+      timezone: 'UTC',
+      baselineWakeTime: '07:00',
+      baselineBedtime: '20:00',
+    };
+    const initialAssessment = {
+      id: 'assm-init',
+      userId: 'uid-hist',
+      profileId: 'child-hist',
+      toddlerName: 'Milo',
+      ageMonths: 24,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      source: 'initial_assessment' as const,
+      problem: 'Frequent waking',
+      resettleMethod: 'Holding',
+      emotionalState: 'Scared because his lips looked blue after coughing',
+      naps: 1,
+      nightWakings: 3,
+      createdAt: '2026-09-01T08:00:00.000Z',
+    };
+    const latestAssessment = {
+      id: 'assm-latest',
+      userId: 'uid-hist',
+      profileId: 'child-hist',
+      toddlerName: 'Milo',
+      ageMonths: 24,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      source: 'child_reassessment' as const,
+      problem: 'Early waking',
+      resettleMethod: 'Patting',
+      emotionalState: 'Worried about loud snoring',
+      naps: 1,
+      nightWakings: 1,
+      createdAt: '2026-12-10T08:00:00.000Z',
+    };
+    const olderReview: any = {
+      id: 'rev-old-2',
+      profileId: 'child-hist',
+      coachMode: 'adjust',
+      childContextSummary: 'Earlier sleep review',
+      progressSummary: {
+        improvements: [],
+        unchangedAreas: [],
+        areasNeedingAttention: ['Noticed breathing pauses during deep sleep'],
+      },
+      nextReviewSuggested: 'In 7 days',
+      createdAt: '2026-10-05T08:00:00.000Z',
+    };
+    const completedRec: any = {
+      id: 'rec-done-1',
+      profileId: 'child-hist',
+      title: 'Consistent wind-down',
+      description: 'Read two books quietly',
+      status: 'completed',
+      parentComment: 'Step completed but high fever and ear infection returned overnight',
+      reviewDate: '2026-10-20',
+    };
+    const calmRec: any = {
+      id: 'rec-calm-1',
+      profileId: 'child-hist',
+      title: 'Dark curtains',
+      description: 'Install blackout shades',
+      status: 'completed',
+      parentComment: 'Works nicely, sleeps calmly',
+      reviewDate: '2026-10-18',
+    };
+
+    // 1. /api/generateSleepPlan path via buildLivingContextForChild
+    const livingCtx = buildLivingContextForChild(profile, [], latestAssessment, {
+      hasMoreUnfetchedLogs: false,
+      initialAssessment,
+      latestAssessment,
+      reviews: [olderReview],
+      recommendations: [completedRec, calmRec],
+    });
+    assert.match(livingCtx.previousAssessmentSummary || '', /Initial assessment:/);
+    assert.match(livingCtx.previousAssessmentSummary || '', /Latest assessment:/);
+    assert.match(livingCtx.previousAssessmentSummary || '', /blue/);
+    assert.ok(!livingCtx.historicalSafetyDigest?.some((d) => d.sourceId === 'rec-calm-1'));
+    assert.ok(livingCtx.historicalSafetyDigest?.some((d) => d.sourceType === 'initial_assessment' && d.field === 'emotionalState' && d.signalKey === 'urgent_discolouration'));
+    assert.ok(livingCtx.historicalSafetyDigest?.some((d) => d.sourceType === 'latest_assessment' && d.field === 'emotionalState' && d.signalKey === 'consult_noisy_breathing'));
+    assert.ok(livingCtx.historicalSafetyDigest?.some((d) => d.sourceType === 'previous_review' && d.sourceId === 'rev-old-2' && d.signalKey === 'urgent_breathing_pauses'));
+    assert.ok(livingCtx.historicalSafetyDigest?.some((d) => d.sourceType === 'recommendation' && d.sourceId === 'rec-done-1' && d.signalKey === 'consult_pain_fever_dehydration'));
+
+    const planValidated = validateSleepPlanPayload({
+      motherName: 'Jordan',
+      toddlerName: 'Milo',
+      gender: 'boy',
+      age: 24,
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      naps: 1,
+      napStart: '13:00',
+      napEnd: '14:30',
+      nightWakings: 1,
+      wakeDuration: '10 minutes',
+      resettleMethod: 'Patting',
+      problem: 'Early waking',
+      emotionalState: 'Tired',
+      parentStyle: 'Gentle',
+      livingContext: livingCtx,
+    });
+    assert.equal(planValidated.ok, true);
+    if (!planValidated.ok) return;
+    const planGate = evaluateMedicalSafetyGate(
+      buildGenerateSleepPlanSafetyInput({
+        inputs: planValidated.data,
+        rawSafetyFields: planValidated.rawSafetyFields,
+        livingContext: planValidated.livingContext,
+      }),
+      fixedOpts
+    );
+    assert.equal(planGate.hasUrgentRedFlag, true);
+    assert.equal(planGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_discolouration'), true);
+    assert.equal(planGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_breathing_pauses'), true);
+    assert.equal(planGate.unresolvedFlags.some((f) => f.signalKey === 'consult_noisy_breathing'), true);
+    assert.equal(planGate.unresolvedFlags.some((f) => f.signalKey === 'consult_pain_fever_dehydration'), true);
+
+    // 2. /api/adaptiveCheckIn path
+    const checkInDigest = buildHistoricalSafetyDigest([], {
+      hasMoreUnfetchedLogs: false,
+      extraEntries: collectHistoricalSafetyExtraEntries({
+        assessments: [
+          { ...initialAssessment, isInitial: true, observedDate: '2026-09-01' },
+          { ...latestAssessment, observedDate: '2026-12-10' },
+        ],
+        reviews: [{
+          id: olderReview.id,
+          observedDate: '2026-10-05',
+          childContextSummary: olderReview.childContextSummary,
+          areasNeedingAttention: olderReview.progressSummary.areasNeedingAttention,
+        }],
+        recommendations: [
+          { id: completedRec.id, observedDate: '2026-10-20', parentComment: completedRec.parentComment },
+          { id: calmRec.id, observedDate: '2026-10-18', parentComment: calmRec.parentComment },
+        ],
+      }),
+    });
+    const checkInVal = validateAdaptiveCheckInPayload({
+      profile,
+      logs: [{ id: 'l1', userId: 'uid-hist', profileId: 'child-hist', date: '2026-12-18', wakeTime: '07:00', bedtime: '20:00', nightWakingsCount: 1 }],
+      initialAssessmentSummary: {
+        id: initialAssessment.id,
+        observedDate: '2026-09-01',
+        problem: initialAssessment.problem,
+        emotionalState: initialAssessment.emotionalState,
+      },
+      latestAssessmentSummary: {
+        id: latestAssessment.id,
+        observedDate: '2026-12-10',
+        problem: latestAssessment.problem,
+        emotionalState: latestAssessment.emotionalState,
+      },
+      historicalSafetyDigest: checkInDigest.digest,
+      safetyCoverage: checkInDigest.coverage,
+    }, 'uid-hist');
+    assert.equal(checkInVal.ok, true);
+    if (!checkInVal.ok) return;
+    const checkInGate = evaluateMedicalSafetyGate(
+      buildAdaptiveCheckInSafetyInput({ ...checkInVal.data, userId: 'uid-hist' }),
+      fixedOpts
+    );
+    assert.equal(checkInGate.hasUrgentRedFlag, true);
+    assert.equal(checkInGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_discolouration'), true);
+    assert.equal(checkInGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_breathing_pauses'), true);
+    assert.equal(checkInGate.unresolvedFlags.some((f) => f.signalKey === 'consult_pain_fever_dehydration'), true);
+
+    // 3. /api/adaptiveReview path
+    const reviewVal = validateAdaptiveReviewPayload({
+      profile,
+      initialAssessment,
+      latestAssessment,
+      logs: [],
+      recommendations: [completedRec, calmRec],
+      historicalSafetyDigest: checkInDigest.digest,
+      safetyCoverage: checkInDigest.coverage,
+    }, 'uid-hist');
+    assert.equal(reviewVal.ok, true);
+    if (!reviewVal.ok) return;
+    const reviewCtxRes = buildChildSleepContext(reviewVal.data, 'uid-hist');
+    assert.equal(reviewCtxRes.ok, true);
+    if (!reviewCtxRes.ok) return;
+    assert.equal(reviewCtxRes.context.safetyGate.hasUrgentRedFlag, true);
+    assert.equal(reviewCtxRes.context.safetyGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_discolouration'), true);
+    assert.equal(reviewCtxRes.context.safetyGate.unresolvedFlags.some((f) => f.signalKey === 'urgent_breathing_pauses'), true);
+    assert.equal(reviewCtxRes.context.safetyGate.unresolvedFlags.some((f) => f.signalKey === 'consult_pain_fever_dehydration'), true);
+    assert.equal(reviewCtxRes.context.safetyGate.coverageSummary.serverVerifiedFullHistory, false);
+  });
+
+  it('P2: buildSafetyCacheFingerprint directly serializes clinicianAssessmentReported, ambiguityNote, and recurredAfterResolution', () => {
+    const baseConcern = {
+      signalKey: 'consult_noisy_breathing',
+      label: 'Noisy breathing / snoring',
+      severity: 'pediatrician_consult' as const,
+      status: 'unresolved_historical' as const,
+      firstObservedDate: '2026-10-01',
+      latestObservedDate: '2026-10-01',
+      latestStatusUpdateDate: '2026-10-10',
+      sourceReferences: [
+        {
+          sourceType: 'sleep_log' as const,
+          sourceId: 'l-1',
+          field: 'parentNotes',
+          observedDate: '2026-10-01',
+          isHistorical: true,
+          evidenceTrust: 'server_screened_raw' as const,
+          excerpt: 'loud snoring',
+        },
+      ],
+      parentReportedResolution: {
+        reportedAt: '2026-10-10',
+        summary: 'parent noted improvement',
+        clinicianAssessmentReported: false,
+        clinicianClearanceReported: false,
+      },
+      recurredAfterResolution: false,
+      ambiguityNote: 'Note A',
+    };
+
+    const makeGate = (concern: typeof baseConcern): MedicalSafetyGateResult => ({
+      schemaVersion: 1,
+      hasUrgentRedFlag: false,
+      hasNonUrgentMedicalConcern: true,
+      unattributedEscalation: false,
+      coachMode: 'adjust',
+      recommendedAction: 'proceed_with_consult_notice',
+      safetyFlags: [],
+      historicalFlags: [concern],
+      unresolvedFlags: [concern],
+      reportedStoppedWithoutClearanceFlags: [],
+      reportedResolvedFlags: [],
+      sourceReferences: concern.sourceReferences,
+      coverageSummary: { rawLogsScreenedCount: 1, hasMoreUnfetchedLogs: false, serverVerifiedFullHistory: false },
+      detectedAt: '2026-12-19T17:00:00.000Z',
+      missingInformation: [],
+      legacyPreScreen: {
+        hasUrgentRedFlag: false,
+        hasNonUrgentMedicalConcern: true,
+        matchedSignals: [],
+        safetyFlags: [],
+      },
+    });
+
+    const pre = {
+      hasUrgentRedFlag: false,
+      hasNonUrgentMedicalConcern: true,
+      matchedSignals: [],
+      safetyFlags: [],
+    };
+
+    const fpBase = JSON.stringify(buildSafetyCacheFingerprint(makeGate(baseConcern), [], pre));
+    const fpSame = JSON.stringify(buildSafetyCacheFingerprint(makeGate({ ...baseConcern }), [], pre));
+    const fpClinician = JSON.stringify(buildSafetyCacheFingerprint(makeGate({
+      ...baseConcern,
+      parentReportedResolution: { ...baseConcern.parentReportedResolution, clinicianAssessmentReported: true },
+    }), [], pre));
+    const fpAmbiguity = JSON.stringify(buildSafetyCacheFingerprint(makeGate({
+      ...baseConcern,
+      ambiguityNote: 'Note B',
+    }), [], pre));
+    const fpRecurred = JSON.stringify(buildSafetyCacheFingerprint(makeGate({
+      ...baseConcern,
+      recurredAfterResolution: true,
+    }), [], pre));
+
+    assert.equal(fpBase, fpSame);
+    assert.notEqual(fpBase, fpClinician);
+    assert.notEqual(fpBase, fpAmbiguity);
+    assert.notEqual(fpBase, fpRecurred);
+  });
+
+  it('P2: validates undatedEntriesSkippedCount and invalidDateEntriesSkippedCount as non-negative integers uniformly across all 3 endpoints', () => {
+    const baseProfile = {
+      id: 'child-cov',
+      userId: 'uid-cov',
+      toddlerName: 'Milo',
+      ageMonths: 24,
+      gender: 'boy' as const,
+      timezone: 'UTC',
+      baselineWakeTime: '07:00',
+      baselineBedtime: '20:00',
+    };
+    const baseLog = {
+      id: 'l-cov',
+      userId: 'uid-cov',
+      profileId: 'child-cov',
+      date: '2026-12-18',
+      wakeTime: '07:00',
+      bedtime: '20:00',
+      nightWakingsCount: 1,
+    };
+
+    const checkAll = (cov: Record<string, unknown>) => ({
+      living: validateLivingContext({ profileId: 'child-cov', timezone: 'UTC', safetyCoverage: cov }),
+      checkIn: validateAdaptiveCheckInPayload({ profile: baseProfile, logs: [baseLog], safetyCoverage: cov }, 'uid-cov'),
+      review: validateAdaptiveReviewPayload({ profile: baseProfile, logs: [], recommendations: [], safetyCoverage: cov }, 'uid-cov'),
+    });
+
+    for (const field of ['undatedEntriesSkippedCount', 'invalidDateEntriesSkippedCount'] as const) {
+      for (const good of [undefined, 0, 1, 5]) {
+        const cov = good === undefined ? {} : { [field]: good };
+        const res = checkAll(cov);
+        assert.equal(res.living.ok, true, `living should accept ${field}=${String(good)}`);
+        assert.equal(res.checkIn.ok, true, `checkIn should accept ${field}=${String(good)}`);
+        assert.equal(res.review.ok, true, `review should accept ${field}=${String(good)}`);
+      }
+
+      for (const bad of [-1, 1.5, 0.1, Number.NaN, Number.POSITIVE_INFINITY, '2', null, true]) {
+        const cov = { [field]: bad };
+        const res = checkAll(cov);
+        assert.equal(res.living.ok, false, `living should reject ${field}=${String(bad)}`);
+        assert.equal(res.checkIn.ok, false, `checkIn should reject ${field}=${String(bad)}`);
+        assert.equal(res.review.ok, false, `review should reject ${field}=${String(bad)}`);
+        if (!res.living.ok && !res.checkIn.ok && !res.review.ok) {
+          const expected = `safetyCoverage.${field} must be a non-negative integer.`;
+          assert.equal(res.living.error, expected);
+          assert.equal(res.checkIn.error, expected);
+          assert.equal(res.review.error, expected);
+          assert.equal(res.checkIn.status, 400);
+          assert.equal(res.review.status, 400);
+        }
+      }
+    }
+  });
+});
+
 
 
 

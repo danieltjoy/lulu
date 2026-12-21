@@ -212,6 +212,8 @@ const SAFETY_COVERAGE_ALLOWED_KEYS = new Set([
   'oldestScannedDate',
   'hasMoreUnfetchedLogs',
   'digestTruncated',
+  'undatedEntriesSkippedCount',
+  'invalidDateEntriesSkippedCount',
 ]);
 
 function validateAssessmentForContext(
@@ -677,6 +679,22 @@ export function validateAdaptiveReviewPayload(
     if (bad.length > 0) {
       return { ok: false, status: 400, error: `Unsupported field(s) in safetyCoverage: ${bad.join(', ')}.` };
     }
+    if (
+      cov.undatedEntriesSkippedCount !== undefined &&
+      (typeof cov.undatedEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.undatedEntriesSkippedCount) ||
+        cov.undatedEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, status: 400, error: 'safetyCoverage.undatedEntriesSkippedCount must be a non-negative integer.' };
+    }
+    if (
+      cov.invalidDateEntriesSkippedCount !== undefined &&
+      (typeof cov.invalidDateEntriesSkippedCount !== 'number' ||
+        !Number.isInteger(cov.invalidDateEntriesSkippedCount) ||
+        cov.invalidDateEntriesSkippedCount < 0)
+    ) {
+      return { ok: false, status: 400, error: 'safetyCoverage.invalidDateEntriesSkippedCount must be a non-negative integer.' };
+    }
     validatedCoverage = {
       ...(typeof cov.clientLogsScannedCount === 'number' && Number.isFinite(cov.clientLogsScannedCount) && cov.clientLogsScannedCount >= 0
         ? { clientLogsScannedCount: Math.round(cov.clientLogsScannedCount) }
@@ -688,6 +706,12 @@ export function validateAdaptiveReviewPayload(
         ? { hasMoreUnfetchedLogs: cov.hasMoreUnfetchedLogs }
         : {}),
       ...(typeof cov.digestTruncated === 'boolean' ? { digestTruncated: cov.digestTruncated } : {}),
+      ...(typeof cov.undatedEntriesSkippedCount === 'number' && Number.isInteger(cov.undatedEntriesSkippedCount) && cov.undatedEntriesSkippedCount >= 0
+        ? { undatedEntriesSkippedCount: cov.undatedEntriesSkippedCount }
+        : {}),
+      ...(typeof cov.invalidDateEntriesSkippedCount === 'number' && Number.isInteger(cov.invalidDateEntriesSkippedCount) && cov.invalidDateEntriesSkippedCount >= 0
+        ? { invalidDateEntriesSkippedCount: cov.invalidDateEntriesSkippedCount }
+        : {}),
     };
   }
 
@@ -771,7 +795,8 @@ function summarizeAssessment(
     formatTimestampDate(assm.createdAt, timezone) ||
     sanitizePromptText(typeof assm.createdAt === 'string' ? assm.createdAt : '', 40) ||
     'Date unknown';
-  return `${label} (${dt}): Wake ${assm.wakeTime || 'unknown'}, Bed ${assm.bedtime || 'unknown'}, Naps ${typeof assm.naps === 'number' ? assm.naps : 'unknown'}, Wakings ${typeof assm.nightWakings === 'number' ? assm.nightWakings : 'unknown'}/night, Resettling "${sanitizePromptText(assm.resettleMethod, 200) || 'unknown'}", Concern "${sanitizePromptText(assm.problem, 400) || 'none stated'}".`;
+  const emotionalText = sanitizePromptText(assm.emotionalState, 200);
+  return `${label} (${dt}): Wake ${assm.wakeTime || 'unknown'}, Bed ${assm.bedtime || 'unknown'}, Naps ${typeof assm.naps === 'number' ? assm.naps : 'unknown'}, Wakings ${typeof assm.nightWakings === 'number' ? assm.nightWakings : 'unknown'}/night, Resettling "${sanitizePromptText(assm.resettleMethod, 200) || 'unknown'}"${emotionalText ? `, Parent state "${emotionalText}"` : ''}, Concern "${sanitizePromptText(assm.problem, 400) || 'none stated'}".`;
 }
 
 /**

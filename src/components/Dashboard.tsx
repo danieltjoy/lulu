@@ -72,8 +72,10 @@ import {
 } from '../utils/adaptiveSafety';
 import {
   buildHistoricalSafetyDigest,
+  collectHistoricalSafetyExtraEntries,
   isLevel1EscalationNotice,
 } from '../utils/medicalSafetyGate';
+import { isValidCalendarDate } from '../utils/sleepValidation';
 import { generateAdaptiveCheckIn } from '../services/geminiService';
 import SleepTrendsPanel from './SleepTrendsPanel';
 import DailyCheckInCard from './DailyCheckInCard';
@@ -174,6 +176,7 @@ export default function Dashboard() {
   const [profiles, setProfiles] = useState<ChildProfileRecord[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [logs, setLogs] = useState<SleepLogEntry[]>([]);
+  const [logsOwnerProfileId, setLogsOwnerProfileId] = useState<string | null>(null);
   const [recommendations, setRecommendations] = useState<RecommendationRecord[]>([]);
   const [reviews, setReviews] = useState<SleepReviewRecord[]>([]);
   const [showArchivedChildren, setShowArchivedChildren] = useState(false);
@@ -253,6 +256,9 @@ export default function Dashboard() {
   const [adaptiveError, setAdaptiveError] = useState<string | null>(null);
   const adaptiveAbortRef = useRef<AbortController | null>(null);
   const adaptiveInFlightRef = useRef(false);
+  const latestProfileIdRef = useRef<string | null>(activeProfileId);
+  const logsOwnerProfileIdRef = useRef<string | null>(null);
+  const logsCursorRef = useRef<SleepLogPageCursor>(null);
 
   // Plans tab filter & manual association
   const [planFilterChildId, setPlanFilterChildId] = useState<string>('all');
@@ -355,6 +361,17 @@ export default function Dashboard() {
     [reviews, activeProfileId]
   );
 
+  const logsBelongToActiveProfile = Boolean(
+    activeProfileId && logsOwnerProfileId === activeProfileId
+  );
+
+  const activeChildLogs = useMemo(() => {
+    if (!activeProfileId || logsOwnerProfileId !== activeProfileId) {
+      return [];
+    }
+    return logs.filter((l) => !l.profileId || l.profileId === activeProfileId);
+  }, [logs, logsOwnerProfileId, activeProfileId]);
+
   const openRecommendationsCount = useMemo(
     () =>
       activeChildRecommendations.filter(
@@ -410,6 +427,7 @@ export default function Dashboard() {
   }, [activeProfile, account?.timezone]);
 
   useEffect(() => {
+    latestProfileIdRef.current = activeProfileId;
     adaptiveAbortRef.current?.abort();
     adaptiveAbortRef.current = null;
     adaptiveInFlightRef.current = false;
@@ -419,39 +437,50 @@ export default function Dashboard() {
     setAdaptiveError(null);
     setParentFocus('');
 
-    if (!user || !activeProfileId) {
-      setLogs([]);
-      setLogsCursor(null);
-      setHasMoreLogs(false);
-      setRecommendations([]);
-      setReviews([]);
-      return;
-    }
-    let cancelled = false;
-    setLoadingLogs(true);
+    // Clear child-scoped state immediately on every profile switch (prevents cross-profile carry-over,
+    // including legacy logs missing profileId).
+    logsOwnerProfileIdRef.current = null;
+    logsCursorRef.current = null;
+    setLogs([]);
+    setLogsOwnerProfileId(null);
     setLogsCursor(null);
     setHasMoreLogs(false);
+    setRecommendations([]);
+    setReviews([]);
+
+    if (!user || !activeProfileId) {
+      setLoadingLogs(false);
+      return;
+    }
+    const targetProfileId = activeProfileId;
+    let cancelled = false;
+    setLoadingLogs(true);
     setLogStatus(null);
 
     Promise.all([
-      fetchSleepLogsPage(user.uid, activeProfileId, { pageSize: 90 }).catch(() => ({
+      fetchSleepLogsPage(user.uid, targetProfileId, { pageSize: 90 }).catch(() => ({
         logs: [] as SleepLogEntry[],
         lastDoc: null,
         hasMore: false,
       })),
-      fetchRecommendationHistory(user.uid, activeProfileId, 50).catch(() => []),
-      fetchSleepReviews(user.uid, activeProfileId, 20).catch(() => []),
+      fetchRecommendationHistory(user.uid, targetProfileId, 50).catch(() => []),
+      fetchSleepReviews(user.uid, targetProfileId, 20).catch(() => []),
     ])
       .then(([logPage, fetchedRecs, fetchedReviews]) => {
-        if (cancelled) return;
-        setLogs(logPage.logs);
+        if (cancelled || latestProfileIdRef.current !== targetProfileId) return;
+        setLogs(logPage.logs.filter((l) => !l.profileId || l.profileId === targetProfileId));
+        logsOwnerProfileIdRef.current = targetProfileId;
+        setLogsOwnerProfileId(targetProfileId);
+        logsCursorRef.current = logPage.lastDoc;
         setLogsCursor(logPage.lastDoc);
         setHasMoreLogs(logPage.hasMore);
-        setRecommendations(fetchedRecs);
-        setReviews(fetchedReviews);
+        setRecommendations(fetchedRecs.filter((r) => !r.profileId || r.profileId === targetProfileId));
+        setReviews(fetchedReviews.filter((r) => !r.profileId || r.profileId === targetProfileId));
       })
       .finally(() => {
-        if (!cancelled) setLoadingLogs(false);
+        if (!cancelled && latestProfileIdRef.current === targetProfileId) {
+          setLoadingLogs(false);
+        }
       });
 
     return () => {
@@ -461,49 +490,83 @@ export default function Dashboard() {
 
   const refreshActiveLogs = async (options?: { removedLogId?: string; upsertedEntry?: SleepLogEntry }) => {
     if (!user || !activeProfileId) return;
-    const page = await fetchSleepLogsPage(user.uid, activeProfileId, { pageSize: 90 });
+    const targetUserId = user.uid;
+    const targetProfileId = activeProfileId;
+    const page = await fetchSleepLogsPage(targetUserId, targetProfileId, { pageSize: 90 });
+    if (latestProfileIdRef.current !== targetProfileId) return;
+    const sameOwner = logsOwnerProfileIdRef.current === targetProfileId;
     setLogs((prev) => {
-      let base = options?.removedLogId
-        ? prev.filter((item) => item.id !== options.removedLogId)
-        : prev;
+      let base = sameOwner
+        ? options?.removedLogId
+          ? prev.filter((item) => item.id !== options.removedLogId)
+          : prev
+        : [];
       if (options?.upsertedEntry) {
         base = mergePaginatedSleepLogs(base, [options.upsertedEntry], {
-          userId: user.uid,
-          profileId: activeProfileId,
+          userId: targetUserId,
+          profileId: targetProfileId,
         });
       }
       return mergePaginatedSleepLogs(base, page.logs, {
-        userId: user.uid,
-        profileId: activeProfileId,
+        userId: targetUserId,
+        profileId: targetProfileId,
       });
     });
-    if (!logsCursor) {
+    logsOwnerProfileIdRef.current = targetProfileId;
+    setLogsOwnerProfileId(targetProfileId);
+    if (!logsCursorRef.current) {
+      logsCursorRef.current = page.lastDoc;
       setLogsCursor(page.lastDoc);
       setHasMoreLogs(page.hasMore);
     }
   };
 
   const handleLoadOlderLogs = async () => {
-    if (!user || !activeProfileId || !logsCursor || loadingOlderLogs) return;
+    if (
+      !user ||
+      !activeProfileId ||
+      !logsCursorRef.current ||
+      loadingOlderLogs ||
+      logsOwnerProfileId !== activeProfileId
+    ) {
+      return;
+    }
+    const targetUserId = user.uid;
+    const targetProfileId = activeProfileId;
+    const targetCursor = logsCursorRef.current;
     setLoadingOlderLogs(true);
     try {
-      const olderPage = await fetchSleepLogsPage(user.uid, activeProfileId, {
+      const olderPage = await fetchSleepLogsPage(targetUserId, targetProfileId, {
         pageSize: 90,
-        cursor: logsCursor,
+        cursor: targetCursor,
       });
+      if (
+        latestProfileIdRef.current !== targetProfileId ||
+        logsOwnerProfileIdRef.current !== targetProfileId
+      ) {
+        return;
+      }
       setLogs((prev) =>
-        mergePaginatedSleepLogs(prev, olderPage.logs, { userId: user.uid, profileId: activeProfileId })
+        mergePaginatedSleepLogs(prev, olderPage.logs, { userId: targetUserId, profileId: targetProfileId })
       );
+      logsCursorRef.current = olderPage.lastDoc;
       setLogsCursor(olderPage.lastDoc);
       setHasMoreLogs(olderPage.hasMore);
     } catch {
-      setLogStatus({ type: 'err', msg: 'Unable to load older sleep records right now.' });
+      if (latestProfileIdRef.current === targetProfileId) {
+        setLogStatus({ type: 'err', msg: 'Unable to load older sleep records right now.' });
+      }
     } finally {
-      setLoadingOlderLogs(false);
+      if (latestProfileIdRef.current === targetProfileId) {
+        setLoadingOlderLogs(false);
+      }
     }
   };
 
   const handleRecommendationUpdated = (updated: RecommendationRecord) => {
+    if (updated.profileId && latestProfileIdRef.current && updated.profileId !== latestProfileIdRef.current) {
+      return;
+    }
     setRecommendations((prev) =>
       prev.map((item) => (item.id === updated.id ? updated : item))
     );
@@ -513,6 +576,9 @@ export default function Dashboard() {
     savedReview: SleepReviewRecord,
     createdRecs: RecommendationRecord[]
   ) => {
+    if (savedReview.profileId && latestProfileIdRef.current && savedReview.profileId !== latestProfileIdRef.current) {
+      return;
+    }
     setReviews((prev) => [savedReview, ...prev]);
     const todayStr = getTodayDateString(activeProfile?.timezone || account?.timezone);
     const reviewUpdatesMap = new Map(
@@ -802,25 +868,31 @@ export default function Dashboard() {
       isEstimated: logForm.isEstimated,
     };
 
+    const targetUserId = user.uid;
+    const targetProfileId = activeProfileId;
+    const targetTimezone = activeProfile?.timezone || account?.timezone;
+
     try {
       const wasEditingId = editingLogId;
       let savedId: string;
       if (wasEditingId) {
-        savedId = await updateSleepLog(user.uid, activeProfileId, wasEditingId, payload);
+        savedId = await updateSleepLog(targetUserId, targetProfileId, wasEditingId, payload);
       } else {
-        savedId = await addSleepLog(user.uid, activeProfileId, payload);
+        savedId = await addSleepLog(targetUserId, targetProfileId, payload);
       }
 
+      if (latestProfileIdRef.current !== targetProfileId) return;
+
       const existingEdited = wasEditingId
-        ? logs.find((item) => item.id === wasEditingId)
+        ? activeChildLogs.find((item) => item.id === wasEditingId)
         : undefined;
       const optimisticValidated = validateSleepLogInput(payload);
       const upsertedEntry: SleepLogEntry | undefined = optimisticValidated.ok
         ? {
             ...(existingEdited?.createdAt ? { createdAt: existingEdited.createdAt } : {}),
             id: savedId,
-            userId: user.uid,
-            profileId: activeProfileId,
+            userId: targetUserId,
+            profileId: targetProfileId,
             ...optimisticValidated.data,
             updatedAt: new Date(),
           }
@@ -830,13 +902,15 @@ export default function Dashboard() {
         removedLogId: wasEditingId && savedId !== wasEditingId ? wasEditingId : undefined,
         upsertedEntry,
       });
+      if (latestProfileIdRef.current !== targetProfileId) return;
       setEditingLogId(null);
-      setLogForm(createEmptyLogForm(activeProfile?.timezone || account?.timezone));
+      setLogForm(createEmptyLogForm(targetTimezone));
       setLogStatus({
         type: 'ok',
         msg: wasEditingId ? 'Sleep record updated.' : 'Daily sleep record saved.',
       });
     } catch (err: any) {
+      if (latestProfileIdRef.current !== targetProfileId) return;
       const msg = err?.message || 'Unable to save sleep log.';
       setLogStatus({
         type: 'err',
@@ -844,34 +918,53 @@ export default function Dashboard() {
         duplicateDate: msg.includes('already exists') ? logForm.date : undefined,
       });
     } finally {
-      setSavingLog(false);
+      if (latestProfileIdRef.current === targetProfileId) {
+        setSavingLog(false);
+      }
     }
   };
 
   const handleLoadDuplicateDateIntoEditor = () => {
-    const existing = logs.find((l) => l.date === logStatus?.duplicateDate);
+    const existing = activeChildLogs.find((l) => l.date === logStatus?.duplicateDate);
     if (existing) {
       handleStartEditLog(existing);
     }
   };
 
   const handleDeleteLog = async (logId?: string) => {
-    if (!logId || !activeProfileId) return;
+    if (!logId || !activeProfileId || logsOwnerProfileId !== activeProfileId) return;
+    const targetProfileId = activeProfileId;
+    const targetTimezone = activeProfile?.timezone || account?.timezone;
     try {
-      await removeSleepLog(activeProfileId, logId);
-      setLogs((prev) => prev.filter((item) => item.id !== logId));
+      await removeSleepLog(targetProfileId, logId);
+      if (latestProfileIdRef.current !== targetProfileId) return;
+      setLogs((prev) =>
+        logsOwnerProfileIdRef.current === targetProfileId
+          ? prev.filter((item) => item.id !== logId)
+          : prev
+      );
       if (editingLogId === logId) {
         setEditingLogId(null);
-        setLogForm(createEmptyLogForm(activeProfile?.timezone || account?.timezone));
+        setLogForm(createEmptyLogForm(targetTimezone));
       }
     } catch {
-      setLogStatus({ type: 'err', msg: 'Unable to delete sleep log right now.' });
+      if (latestProfileIdRef.current === targetProfileId) {
+        setLogStatus({ type: 'err', msg: 'Unable to delete sleep log right now.' });
+      }
     }
   };
 
   const handleRunAdaptiveCheckIn = async () => {
-    if (!user || !activeProfile || adaptiveInFlightRef.current) return;
-    if (logs.length === 0) {
+    if (
+      !user ||
+      !activeProfile ||
+      adaptiveInFlightRef.current ||
+      loadingLogs ||
+      logsOwnerProfileId !== activeProfileId
+    ) {
+      return;
+    }
+    if (activeChildLogs.length === 0) {
       setAdaptiveError('Log at least 1 day of sleep history before generating an adaptive adjustment.');
       return;
     }
@@ -899,7 +992,7 @@ export default function Dashboard() {
 
       let accumulated = '';
       let lastRender = Date.now();
-      const recent14 = logs.slice(0, 14).reverse();
+      const recent14 = activeChildLogs.slice(0, 14).reverse();
 
       const latestReview = activeChildReviews[0]
         ? {
@@ -943,6 +1036,7 @@ export default function Dashboard() {
               : {}),
             ...(initialAssm.problem ? { problem: initialAssm.problem } : {}),
             ...(initialAssm.resettleMethod ? { resettleMethod: initialAssm.resettleMethod } : {}),
+            ...(initialAssm.emotionalState ? { emotionalState: initialAssm.emotionalState } : {}),
           }
         : null;
       const latestAssmSummary = latestAssm
@@ -953,12 +1047,65 @@ export default function Dashboard() {
               : {}),
             ...(latestAssm.problem ? { problem: latestAssm.problem } : {}),
             ...(latestAssm.resettleMethod ? { resettleMethod: latestAssm.resettleMethod } : {}),
+            ...(latestAssm.emotionalState ? { emotionalState: latestAssm.emotionalState } : {}),
           }
         : null;
 
+      const extraEntries = collectHistoricalSafetyExtraEntries({
+        assessments: [
+          ...(initialAssm
+            ? [{
+                id: initialAssm.id,
+                source: initialAssm.source,
+                isInitial: true,
+                observedDate: formatTimestampDate(initialAssm.createdAt, targetProfile.timezone) || undefined,
+                problem: initialAssm.problem,
+                resettleMethod: initialAssm.resettleMethod,
+                emotionalState: initialAssm.emotionalState,
+              }]
+            : []),
+          ...(latestAssm && (!initialAssm || latestAssm.id !== initialAssm.id)
+            ? [{
+                id: latestAssm.id,
+                source: latestAssm.source,
+                isInitial: latestAssm.source === 'initial_assessment',
+                observedDate: formatTimestampDate(latestAssm.createdAt, targetProfile.timezone) || undefined,
+                problem: latestAssm.problem,
+                resettleMethod: latestAssm.resettleMethod,
+                emotionalState: latestAssm.emotionalState,
+              }]
+            : []),
+        ],
+        reviews: activeChildReviews.map((rev) => ({
+          id: rev.id,
+          observedDate: formatTimestampDate(rev.createdAt, targetProfile.timezone) || undefined,
+          childContextSummary: rev.childContextSummary,
+          nextReviewSuggested: rev.nextReviewSuggested,
+          parentConcerns: rev.parentConcerns,
+          areasNeedingAttention: rev.progressSummary?.areasNeedingAttention,
+        })),
+        recommendations: activeChildRecommendations.map((rec) => {
+          const trimmedReviewDate = typeof rec.reviewDate === 'string' ? rec.reviewDate.trim() : '';
+          const validReviewDate = trimmedReviewDate && isValidCalendarDate(trimmedReviewDate) ? trimmedReviewDate : undefined;
+          const fallbackTsDate =
+            formatTimestampDate(rec.updatedAt, targetProfile.timezone) ||
+            formatTimestampDate(rec.createdAt, targetProfile.timezone) ||
+            undefined;
+          return {
+            id: rec.id,
+            observedDate: validReviewDate || fallbackTsDate || (trimmedReviewDate || undefined),
+            title: rec.title,
+            description: rec.description,
+            reason: rec.reason,
+            parentComment: rec.parentComment,
+          };
+        }),
+      });
+
       const { digest: historicalSafetyDigest, coverage: safetyCoverage } =
-        buildHistoricalSafetyDigest(logs, {
+        buildHistoricalSafetyDigest(activeChildLogs, {
           hasMoreUnfetchedLogs: hasMoreLogs,
+          extraEntries: extraEntries.length > 0 ? extraEntries : undefined,
         });
 
       const finalText = await generateAdaptiveCheckIn(
@@ -984,7 +1131,7 @@ export default function Dashboard() {
           safetyCoverage,
         },
         (chunk) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || latestProfileIdRef.current !== targetProfileId) return;
           accumulated += chunk;
           const now = Date.now();
           if (now - lastRender > 100) {
@@ -995,7 +1142,7 @@ export default function Dashboard() {
         controller.signal
       );
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || latestProfileIdRef.current !== targetProfileId) return;
       setAdaptiveResult(finalText);
 
       // F-06-08: Never persist Level 1 medical safety notices or unsafe advice as a sleep plan.
@@ -1012,7 +1159,7 @@ export default function Dashboard() {
           finalText,
           profilePlanVersions + 2
         );
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || latestProfileIdRef.current !== targetProfileId) return;
         setAdaptivePlanId(saved.planId);
 
         setProfiles((prev) =>
@@ -1040,12 +1187,12 @@ export default function Dashboard() {
           ...prev,
         ]);
       } catch {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && latestProfileIdRef.current === targetProfileId) {
           setAdaptiveError('Your 4-Day guide is ready below, but saving to Plan History failed. Please try again shortly.');
         }
       }
     } catch (err: any) {
-      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      if (err?.name === 'AbortError' || controller.signal.aborted || latestProfileIdRef.current !== targetProfileId) return;
       setAdaptiveResult(null);
       setAdaptiveError(err?.message || 'Unable to generate adaptive check-in right now.');
     } finally {
@@ -1359,7 +1506,7 @@ export default function Dashboard() {
                     { id: 'overview', label: 'Overview', icon: Sparkles },
                     { id: 'routine', label: 'Sleep Routine', icon: Edit3 },
                     { id: 'checkin', label: 'Daily Check-ins', icon: ClipboardCheck },
-                    { id: 'history', label: `Sleep History (${logs.length})`, icon: History },
+                    { id: 'history', label: `Sleep History (${activeChildLogs.length})`, icon: History },
                     { id: 'review', label: 'Sleep Progress Review', icon: TrendingUp },
                     {
                       id: 'recommendations',
@@ -1797,7 +1944,7 @@ export default function Dashboard() {
                 {/* OVERVIEW SUB-VIEW */}
                 {childSubView === 'overview' && (
                   <>
-                    <SleepTrendsPanel profile={activeProfile} logs={logs} />
+                    <SleepTrendsPanel profile={activeProfile} logs={activeChildLogs} />
 
                     {/* Adaptive Coach Snapshot */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1986,13 +2133,13 @@ export default function Dashboard() {
                           Open Full Sleep Log Editor
                         </button>
                       </div>
-                      {logs.filter((l) => l.fallingAsleepBehavior || l.followedRoutine || l.parentFeeling || l.notableChanges || l.parentNotes).length === 0 ? (
+                      {activeChildLogs.filter((l) => l.fallingAsleepBehavior || l.followedRoutine || l.parentFeeling || l.notableChanges || l.parentNotes).length === 0 ? (
                         <p className="text-xs text-neutral-muted">
                           No check-in observations logged for {activeProfile.toddlerName} yet. Submit the quick form above to capture today&apos;s sleep notes.
                         </p>
                       ) : (
                         <div className="divide-y divide-sage-tint/60">
-                          {logs
+                          {activeChildLogs
                             .filter((l) => l.fallingAsleepBehavior || l.followedRoutine || l.parentFeeling || l.notableChanges || l.parentNotes)
                             .slice(0, 7)
                             .map((entry) => (
@@ -2032,7 +2179,8 @@ export default function Dashboard() {
                       key={activeProfile.id}
                       userId={user!.uid}
                       profile={activeProfile}
-                      logs={logs}
+                      logs={activeChildLogs}
+                      loadingLogs={loadingLogs || !logsBelongToActiveProfile}
                       hasMoreLogs={hasMoreLogs}
                       assessments={activeChildAssessments}
                       plans={activeChildPlans}
@@ -2051,7 +2199,7 @@ export default function Dashboard() {
                           Generate Printable 4-Day Adaptive Adjustment Plan
                         </h3>
                         <p className="text-xs text-neutral-muted mt-0.5">
-                          Creates a standalone printable &amp; shareable adjustment plan combining up to {Math.min(logs.length, 14)} logged day(s) for {activeProfile.toddlerName}.
+                          Creates a standalone printable &amp; shareable adjustment plan combining up to {Math.min(activeChildLogs.length, 14)} logged day(s) for {activeProfile.toddlerName}.
                         </p>
                       </div>
 
@@ -2067,7 +2215,12 @@ export default function Dashboard() {
                         />
                         <button
                           type="button"
-                          disabled={generatingAdaptive || logs.length === 0}
+                          disabled={
+                            generatingAdaptive ||
+                            loadingLogs ||
+                            !logsBelongToActiveProfile ||
+                            activeChildLogs.length === 0
+                          }
                           onClick={handleRunAdaptiveCheckIn}
                           className="px-5 py-2.5 rounded-xl border border-navy-deep text-navy-deep hover:bg-sage-tint/40 text-sm font-medium transition-colors disabled:opacity-50 inline-flex items-center justify-center gap-2 whitespace-nowrap"
                         >
@@ -2532,13 +2685,13 @@ export default function Dashboard() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Left 7 cols: Trends + History Table */}
                 <div className="lg:col-span-7 space-y-6">
-                  <SleepTrendsPanel profile={activeProfile} logs={logs} />
+                  <SleepTrendsPanel profile={activeProfile} logs={activeChildLogs} />
 
                   <div className="bg-neutral-card rounded-2xl border border-sage-tint overflow-hidden">
                     <div className="px-6 py-4 border-b border-sage-tint flex items-center justify-between">
                       <h3 className="text-base font-semibold text-navy-deep flex items-center gap-2">
                         <Calendar className="w-4 h-4 text-sage-base" />
-                        Daily Sleep Records ({logs.length})
+                        Daily Sleep Records ({activeChildLogs.length})
                       </h3>
                       <span className="text-[11px] text-neutral-muted">
                         TZ: {activeProfile.timezone || account?.timezone || 'UTC'}
@@ -2549,13 +2702,13 @@ export default function Dashboard() {
                       <div className="p-8 flex justify-center">
                         <Loader2 className="w-6 h-6 animate-spin text-sage-base" />
                       </div>
-                    ) : logs.length === 0 ? (
+                    ) : activeChildLogs.length === 0 ? (
                       <div className="p-8 text-center text-sm text-neutral-muted">
                         No sleep records logged for {activeProfile.toddlerName} yet. Use the form on the right to record today or a past day.
                       </div>
                     ) : (
                       <div className="divide-y divide-sage-tint/60">
-                        {logs.map((entry) => (
+                        {activeChildLogs.map((entry) => (
                           <div key={entry.id} className="p-4 hover:bg-neutral-bg/50 transition-colors space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 flex-wrap">

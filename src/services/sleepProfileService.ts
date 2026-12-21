@@ -22,6 +22,7 @@ import { db } from '../firebase';
 import { handleFirestoreError, OperationType } from '../utils/firebaseError';
 import {
   LivingProfileContextPayload,
+  isValidCalendarDate,
   parseSleepReport,
 } from '../utils/sleepValidation';
 import {
@@ -47,7 +48,11 @@ import {
   buildSleepLogUpdatePlan,
   SleepLogClearableField,
 } from '../utils/sleepLogUpdate';
-import { buildHistoricalSafetyDigest } from '../utils/medicalSafetyGate';
+import type { RecommendationRecord, SleepReviewRecord } from '../utils/adaptiveSafety';
+import {
+  buildHistoricalSafetyDigest,
+  collectHistoricalSafetyExtraEntries,
+} from '../utils/medicalSafetyGate';
 
 const clampStr = (val: unknown, max: number) => String(val ?? '').trim().slice(0, max);
 
@@ -787,7 +792,13 @@ export function buildLivingContextForChild(
   profile: ChildProfileRecord,
   recentLogs: SleepLogEntry[],
   previousAssessment?: AssessmentRecord | null,
-  options?: { hasMoreUnfetchedLogs?: boolean | 'unknown' }
+  options?: {
+    hasMoreUnfetchedLogs?: boolean | 'unknown';
+    initialAssessment?: AssessmentRecord | null;
+    latestAssessment?: AssessmentRecord | null;
+    reviews?: SleepReviewRecord[];
+    recommendations?: RecommendationRecord[];
+  }
 ): LivingProfileContextPayload {
   const logs14 = recentLogs.slice(0, 14);
   const trends = aggregateSleepTrends(logs14, {
@@ -806,9 +817,36 @@ export function buildLivingContextForChild(
     .filter((s) => s.includes(':'))
     .join(' | ');
 
-  const previousAssessmentSummary = previousAssessment
-    ? `On previous assessment: wake ${previousAssessment.wakeTime || 'unknown'}, bed ${previousAssessment.bedtime || 'unknown'}, naps ${previousAssessment.naps}, wakings ${previousAssessment.nightWakings}/night, concern "${previousAssessment.problem}".`
-    : undefined;
+  const latestAssm =
+    options?.latestAssessment !== undefined ? options.latestAssessment : previousAssessment ?? null;
+  const initialAssm =
+    options?.initialAssessment !== undefined
+      ? options.initialAssessment
+      : previousAssessment?.source === 'initial_assessment'
+        ? previousAssessment
+        : null;
+
+  const isDistinctInitial = Boolean(
+    initialAssm && (!latestAssm || initialAssm.id !== latestAssm.id)
+  );
+
+  const summaryParts: string[] = [];
+  if (latestAssm) {
+    const label =
+      latestAssm.source === 'initial_assessment' && !isDistinctInitial
+        ? 'Initial assessment'
+        : 'Latest assessment';
+    summaryParts.push(
+      `${label}: wake ${latestAssm.wakeTime || 'unknown'}, bed ${latestAssm.bedtime || 'unknown'}, naps ${latestAssm.naps}, wakings ${latestAssm.nightWakings}/night${latestAssm.emotionalState ? `, parent state "${latestAssm.emotionalState}"` : ''}, concern "${latestAssm.problem}".`
+    );
+  }
+  if (isDistinctInitial && initialAssm) {
+    summaryParts.push(
+      `Initial assessment: wake ${initialAssm.wakeTime || 'unknown'}, bed ${initialAssm.bedtime || 'unknown'}, naps ${initialAssm.naps}, wakings ${initialAssm.nightWakings}/night${initialAssm.emotionalState ? `, parent state "${initialAssm.emotionalState}"` : ''}, concern "${initialAssm.problem}".`
+    );
+  }
+  const previousAssessmentSummary =
+    summaryParts.length > 0 ? summaryParts.join(' ').slice(0, 1200) : undefined;
 
   const missingParts: string[] = [];
   if (!profile.dateOfBirth) missingParts.push('Exact date of birth not saved (using stated age in months)');
@@ -817,30 +855,69 @@ export function buildLivingContextForChild(
   if (logs14.length === 0) missingParts.push('No daily sleep history logs available yet');
   if (trends.estimatedLogsCount > 0) missingParts.push(`${trends.estimatedLogsCount} recent log(s) marked as parent-estimated`);
 
-  const prevAssmDate = previousAssessment
-    ? formatTimestampDate(previousAssessment.createdAt, profile.timezone) || undefined
-    : undefined;
+  const resolveAssmDate = (assm: AssessmentRecord) =>
+    formatTimestampDate(assm.createdAt, profile.timezone) || undefined;
+
+  const assessmentsForDigest = [
+    ...(isDistinctInitial && initialAssm
+      ? [{
+          id: initialAssm.id,
+          source: initialAssm.source,
+          isInitial: true,
+          observedDate: resolveAssmDate(initialAssm),
+          problem: initialAssm.problem,
+          resettleMethod: initialAssm.resettleMethod,
+          emotionalState: initialAssm.emotionalState,
+        }]
+      : []),
+    ...(latestAssm
+      ? [{
+          id: latestAssm.id,
+          source: latestAssm.source,
+          isInitial: latestAssm.source === 'initial_assessment',
+          observedDate: resolveAssmDate(latestAssm),
+          problem: latestAssm.problem,
+          resettleMethod: latestAssm.resettleMethod,
+          emotionalState: latestAssm.emotionalState,
+        }]
+      : []),
+  ];
+
+  const reviewsForDigest = (options?.reviews || []).map((rev) => ({
+    id: rev.id,
+    observedDate: formatTimestampDate(rev.createdAt, profile.timezone) || undefined,
+    childContextSummary: rev.childContextSummary,
+    nextReviewSuggested: rev.nextReviewSuggested,
+    parentConcerns: rev.parentConcerns,
+    areasNeedingAttention: rev.progressSummary?.areasNeedingAttention,
+  }));
+
+  const recsForDigest = (options?.recommendations || []).map((rec) => {
+    const trimmedReviewDate = typeof rec.reviewDate === 'string' ? rec.reviewDate.trim() : '';
+    const validReviewDate = trimmedReviewDate && isValidCalendarDate(trimmedReviewDate) ? trimmedReviewDate : undefined;
+    const fallbackTsDate =
+      formatTimestampDate(rec.updatedAt, profile.timezone) ||
+      formatTimestampDate(rec.createdAt, profile.timezone) ||
+      undefined;
+    return {
+      id: rec.id,
+      observedDate: validReviewDate || fallbackTsDate || (trimmedReviewDate || undefined),
+      title: rec.title,
+      description: rec.description,
+      reason: rec.reason,
+      parentComment: rec.parentComment,
+    };
+  });
+
+  const extraEntries = collectHistoricalSafetyExtraEntries({
+    assessments: assessmentsForDigest,
+    reviews: reviewsForDigest,
+    recommendations: recsForDigest,
+  });
 
   const { digest, coverage } = buildHistoricalSafetyDigest(recentLogs, {
     hasMoreUnfetchedLogs: options?.hasMoreUnfetchedLogs ?? 'unknown',
-    extraEntries: previousAssessment
-      ? [
-          {
-            sourceType: previousAssessment.source === 'initial_assessment' ? 'initial_assessment' : 'latest_assessment',
-            sourceId: previousAssessment.id,
-            field: 'problem',
-            observedDate: prevAssmDate,
-            text: previousAssessment.problem,
-          },
-          {
-            sourceType: previousAssessment.source === 'initial_assessment' ? 'initial_assessment' : 'latest_assessment',
-            sourceId: previousAssessment.id,
-            field: 'resettleMethod',
-            observedDate: prevAssmDate,
-            text: previousAssessment.resettleMethod,
-          },
-        ]
-      : undefined,
+    extraEntries: extraEntries.length > 0 ? extraEntries : undefined,
   });
 
   return {
