@@ -56,7 +56,45 @@
         "mode": { "type": "string", "enum": ["baseline", "adaptive_checkin"], "maxLength": 32 },
         "createdAt": { "type": "timestamp" }
       },
-      "required": ["content", "createdAt"]
+      "required": ["userId", "content", "createdAt"]
+    },
+    "SharedPlan": {
+      "title": "SharedPlan",
+      "description": "Public read-only, non-premium, PII-redacted sleep plan summary keyed by SHA-256 hash of a random share token",
+      "type": "object",
+      "properties": {
+        "tokenHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "sharedContent": { "type": "string", "minLength": 1, "maxLength": 20000 },
+        "childLabel": { "type": "string", "enum": ["Toddler Sleep Summary", "Adaptive Sleep Summary"], "maxLength": 64 },
+        "sleepScore": { "type": "number" },
+        "mode": { "type": "string", "enum": ["baseline", "adaptive_checkin"], "maxLength": 32 },
+        "planVersion": { "type": "number" },
+        "containsPremiumContent": { "type": "boolean" },
+        "revoked": { "type": "boolean" },
+        "expiresAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" },
+        "revokedAt": { "type": "timestamp" }
+      },
+      "required": ["tokenHash", "sharedContent", "containsPremiumContent", "revoked", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "SharedPlanRegistry": {
+      "title": "SharedPlanRegistry",
+      "description": "Private owner-only mapping from share token SHA-256 hash to plan ownership and revocation metadata",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "planId": { "type": "string", "maxLength": 128 },
+        "profileId": { "type": "string", "maxLength": 128 },
+        "tokenHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "shareLabel": { "type": "string", "maxLength": 80 },
+        "revoked": { "type": "boolean" },
+        "expiresAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" },
+        "revokedAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "planId", "tokenHash", "revoked", "expiresAt", "createdAt", "updatedAt"]
     },
     "ChildProfile": {
       "title": "ChildProfile",
@@ -248,7 +286,15 @@
     },
     "plans/{planId}": {
       "schema": "Plan",
-      "description": "Storage for generated baseline and adaptive sleep plans"
+      "description": "Private owner-only storage for generated baseline and adaptive sleep plans"
+    },
+    "sharedPlans/{tokenHash}": {
+      "schema": "SharedPlan",
+      "description": "Read-only, expiring, revocable, PII-redacted, non-premium shared plan summaries keyed by SHA-256 token hash"
+    },
+    "sharedPlanRegistry/{tokenHash}": {
+      "schema": "SharedPlanRegistry",
+      "description": "Private owner/admin registry linking share token hashes to private plans for revocation and lifecycle management"
     },
     "assessments/{assessmentId}": {
       "schema": "Assessment",

@@ -178,80 +178,82 @@ export function useReportGeneration() {
       let newPlanId: string | null = null;
       let newAssessmentId: string | null = null;
 
-      // Save Plan first (generate ID so assessment can reference planId, and update plan with profileId)
-      try {
-        const planRef = doc(collection(db, 'plans'));
-        newPlanId = planRef.id;
-
-        if (userId && selectedProfileId) {
-          try {
-            newAssessmentId = await saveAssessment(
-              userId,
-              selectedProfileId,
-              options?.assessmentSource || 'child_reassessment',
-              {
-                toddlerName: formData.toddlerName,
-                age: Number(formData.age),
-                wakeTime: formData.wakeTime,
-                bedtime: formData.bedtime,
-                naps: Number(formData.naps),
-                napStart: formData.napStart,
-                napEnd: formData.napEnd,
-                nightWakings: Number(formData.nightWakings),
-                wakeDuration: formData.wakeDuration,
-                resettleMethod: formData.resettleMethod,
-                problem: formData.problem,
-                emotionalState: formData.emotionalState,
-                parentStyle: formData.parentStyle,
-              },
-              newPlanId
-            );
-            if (!controller.signal.aborted) {
-              setSavedAssessmentId(newAssessmentId);
-            }
-          } catch {
-            // Non-blocking if assessment creation fails
-          }
-        }
-
-        await setDoc(planRef, {
-          ...(userId ? { userId: clamp(userId, 128) } : {}),
-          content: clamp(currentResult, 100000),
-          toddlerName: clamp(formData.toddlerName, 100),
-          ...(selectedProfileId ? { profileId: clamp(selectedProfileId, 128) } : {}),
-          ...(newAssessmentId ? { assessmentId: clamp(newAssessmentId, 128) } : {}),
-          ...(options?.profile?.latestPlanId ? { parentPlanId: clamp(options.profile.latestPlanId, 128) } : {}),
-          mode: 'baseline',
-          planVersion: Math.max(1, options?.nextPlanVersion || 1),
-          createdAt: serverTimestamp()
-        });
-        if (!controller.signal.aborted) {
-          setPlanId(newPlanId);
-        }
-
-        if (userId && selectedProfileId) {
-          await updateChildProfile(selectedProfileId, {
-            motherName: formData.motherName,
-            toddlerName: formData.toddlerName,
-            ageMonths: Number(formData.age),
-            gender: formData.gender === 'boy' || formData.gender === 'girl' || formData.gender === 'neutral'
-              ? formData.gender
-              : 'neutral',
-            baselineWakeTime: formData.wakeTime,
-            baselineBedtime: formData.bedtime,
-            baselineNaps: Number(formData.naps),
-            nightResettleMethod: formData.resettleMethod,
-            preferredStyle: formData.parentStyle,
-            primaryChallenge: formData.problem,
-            latestPlanId: newPlanId,
-            ...(parsed.sleepScore !== null ? { currentSleepScore: parsed.sleepScore } : {}),
-          });
-        }
-      } catch (fbErr) {
+      // Only authenticated, email-verified owners may persist plans to private Firestore `/plans/{planId}`
+      if (userId && activeUser?.emailVerified) {
         try {
-          handleFirestoreError(fbErr, OperationType.CREATE, 'plans');
-        } catch {
-          // Keep generated report visible even if Firestore save fails
+          const planRef = doc(collection(db, 'plans'));
+          newPlanId = planRef.id;
+
+          if (selectedProfileId) {
+            try {
+              newAssessmentId = await saveAssessment(
+                userId,
+                selectedProfileId,
+                options?.assessmentSource || 'child_reassessment',
+                {
+                  toddlerName: formData.toddlerName,
+                  age: Number(formData.age),
+                  wakeTime: formData.wakeTime,
+                  bedtime: formData.bedtime,
+                  naps: Number(formData.naps),
+                  napStart: formData.napStart,
+                  napEnd: formData.napEnd,
+                  nightWakings: Number(formData.nightWakings),
+                  wakeDuration: formData.wakeDuration,
+                  resettleMethod: formData.resettleMethod,
+                  problem: formData.problem,
+                  emotionalState: formData.emotionalState,
+                  parentStyle: formData.parentStyle,
+                },
+                newPlanId
+              );
+              if (!controller.signal.aborted) {
+                setSavedAssessmentId(newAssessmentId);
+              }
+            } catch {
+              // Non-blocking if assessment creation fails
+            }
+          }
+
+          await setDoc(planRef, {
+            userId: clamp(userId, 128),
+            content: clamp(currentResult, 100000),
+            toddlerName: clamp(formData.toddlerName, 100),
+            ...(selectedProfileId ? { profileId: clamp(selectedProfileId, 128) } : {}),
+            ...(newAssessmentId ? { assessmentId: clamp(newAssessmentId, 128) } : {}),
+            ...(options?.profile?.latestPlanId ? { parentPlanId: clamp(options.profile.latestPlanId, 128) } : {}),
+            mode: 'baseline',
+            planVersion: Math.max(1, options?.nextPlanVersion || 1),
+            createdAt: serverTimestamp()
+          });
+          if (!controller.signal.aborted) {
+            setPlanId(newPlanId);
+          }
+
+          if (selectedProfileId) {
+            await updateChildProfile(selectedProfileId, {
+              motherName: formData.motherName,
+              toddlerName: formData.toddlerName,
+              ageMonths: Number(formData.age),
+              gender: formData.gender === 'boy' || formData.gender === 'girl' || formData.gender === 'neutral'
+                ? formData.gender
+                : 'neutral',
+              baselineWakeTime: formData.wakeTime,
+              baselineBedtime: formData.bedtime,
+              baselineNaps: Number(formData.naps),
+              nightResettleMethod: formData.resettleMethod,
+              preferredStyle: formData.parentStyle,
+              primaryChallenge: formData.problem,
+              latestPlanId: newPlanId,
+              ...(parsed.sleepScore !== null ? { currentSleepScore: parsed.sleepScore } : {}),
+            });
+          }
+        } catch (fbErr) {
+          try {
+            handleFirestoreError(fbErr, OperationType.CREATE, 'plans');
+          } catch {
+            // Keep generated report visible even if Firestore save fails
+          }
         }
       }
 

@@ -27,6 +27,19 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/childProfiles/$(profileId))
         && get(/databases/$(database)/documents/childProfiles/$(profileId)).data.userId == request.auth.uid;
     }
+    function isPlanOwner(planId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/plans/$(planId))
+        && get(/databases/$(database)/documents/plans/$(planId)).data.userId == request.auth.uid;
+    }
+    function isValidShareTokenHash(tokenHash) {
+      return tokenHash is string && tokenHash.size() == 64 && tokenHash.matches('^[a-f0-9]{64}$');
+    }
+    function isSharedPlanRegistryOwner(tokenHash) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash))
+        && get(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.userId == request.auth.uid;
+    }
 
     function isValidUserAccount(data, userId) {
       return data.keys().hasAll(['userId', 'createdAt', 'updatedAt'])
@@ -69,20 +82,98 @@ service cloud.firestore {
     }
 
     function isValidPlan(data) {
-      return data.keys().hasAll(['content', 'createdAt'])
+      return data.keys().hasAll(['userId', 'content', 'createdAt'])
         && data.keys().hasOnly([
           'userId', 'content', 'toddlerName', 'profileId', 'assessmentId',
           'planVersion', 'parentPlanId', 'mode', 'createdAt'
         ])
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
         && data.content is string && data.content.size() > 0 && data.content.size() <= 100000
         && data.createdAt == request.time
-        && isValidOptionalUserId(data)
         && (!('toddlerName' in data) || (data.toddlerName is string && data.toddlerName.size() <= 100))
-        && (!('profileId' in data) || (isSignedIn() && data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)))
-        && (!('assessmentId' in data) || (isSignedIn() && data.assessmentId is string && isValidId(data.assessmentId)))
+        && (!('profileId' in data) || (data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)))
+        && (!('assessmentId' in data) || (
+          data.assessmentId is string && isValidId(data.assessmentId)
+          && (
+            !exists(/databases/$(database)/documents/assessments/$(data.assessmentId))
+            || get(/databases/$(database)/documents/assessments/$(data.assessmentId)).data.userId == request.auth.uid
+          )
+        ))
         && (!('planVersion' in data) || (data.planVersion is number && data.planVersion >= 1 && data.planVersion <= 1000))
-        && (!('parentPlanId' in data) || (data.parentPlanId is string && isValidId(data.parentPlanId)))
+        && (!('parentPlanId' in data) || (
+          data.parentPlanId is string && isValidId(data.parentPlanId)
+          && (
+            !exists(/databases/$(database)/documents/plans/$(data.parentPlanId))
+            || get(/databases/$(database)/documents/plans/$(data.parentPlanId)).data.userId == request.auth.uid
+          )
+        ))
         && (!('mode' in data) || (data.mode in ['baseline', 'adaptive_checkin']));
+    }
+
+    function isValidSharedPlan(data, tokenHash) {
+      return data.keys().hasAll([
+          'tokenHash', 'sharedContent', 'containsPremiumContent',
+          'revoked', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tokenHash', 'sharedContent', 'childLabel', 'sleepScore',
+          'mode', 'planVersion', 'containsPremiumContent',
+          'revoked', 'expiresAt', 'createdAt', 'updatedAt', 'revokedAt'
+        ])
+        && isValidShareTokenHash(tokenHash)
+        && data.tokenHash == tokenHash
+        && data.sharedContent is string
+        && data.sharedContent.size() > 0
+        && data.sharedContent.size() <= 20000
+        && !data.sharedContent.matches('(?is).*PREMIUM_CONTENT_START.*')
+        && data.containsPremiumContent == false
+        && data.revoked == false
+        && !('revokedAt' in data)
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(90, 'd')
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && (!('childLabel' in data) || (data.childLabel in ['Toddler Sleep Summary', 'Adaptive Sleep Summary']))
+        && (!('sleepScore' in data) || (data.sleepScore is number && data.sleepScore >= 0 && data.sleepScore <= 100))
+        && (!('mode' in data) || (data.mode in ['baseline', 'adaptive_checkin']))
+        && (!('planVersion' in data) || (data.planVersion is number && data.planVersion >= 1 && data.planVersion <= 1000));
+    }
+
+    function isValidSharedPlanRegistry(data, tokenHash) {
+      return data.keys().hasAll([
+          'userId', 'planId', 'tokenHash', 'revoked', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'planId', 'profileId', 'tokenHash', 'shareLabel',
+          'revoked', 'expiresAt', 'createdAt', 'updatedAt', 'revokedAt'
+        ])
+        && isValidShareTokenHash(tokenHash)
+        && data.tokenHash == tokenHash
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.planId is string && isValidId(data.planId) && isPlanOwner(data.planId)
+        && (!('profileId' in data) || (data.profileId is string && isValidId(data.profileId) && isProfileOwner(data.profileId)))
+        && (!('shareLabel' in data) || (data.shareLabel is string && data.shareLabel.size() <= 80))
+        && data.revoked == false
+        && !('revokedAt' in data)
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(90, 'd')
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidShareLifecycleUpdate(data, prev) {
+      return data.revoked is bool
+        && (prev.revoked == false || data.revoked == true)
+        && data.updatedAt == request.time
+        && data.expiresAt is timestamp
+        && data.expiresAt <= request.time + duration.value(90, 'd')
+        && (
+          (data.revoked == true && prev.revoked == false && data.revokedAt == request.time && data.expiresAt == prev.expiresAt)
+          || (data.revoked == true && prev.revoked == true && data.revokedAt == prev.revokedAt && data.expiresAt == prev.expiresAt)
+          || (data.revoked == false && !('revokedAt' in data) && prev.expiresAt > request.time && data.expiresAt > request.time)
+        );
     }
 
     function isValidChildProfile(data) {
@@ -305,9 +396,10 @@ service cloud.firestore {
     }
 
     match /plans/{planId} {
-      allow get: if isValidId(planId);
-      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
-      allow create: if isValidId(planId) && isValidPlan(incoming());
+      allow get: if isValidId(planId)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidId(planId) && isVerifiedUser() && isValidPlan(incoming());
       allow update: if isValidId(planId)
         && isVerifiedUser()
         && existing().userId == request.auth.uid
@@ -317,6 +409,70 @@ service cloud.firestore {
         && isValidId(incoming().profileId)
         && isProfileOwner(incoming().profileId);
       allow delete: if isValidId(planId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+    }
+
+    match /sharedPlans/{tokenHash} {
+      allow get: if isValidShareTokenHash(tokenHash)
+        && resource != null
+        && (
+          (resource.data.revoked == false
+            && resource.data.expiresAt is timestamp
+            && resource.data.expiresAt > request.time)
+          || isAdmin()
+          || isSharedPlanRegistryOwner(tokenHash)
+        );
+      allow list: if isAdmin();
+      allow create: if isValidShareTokenHash(tokenHash)
+        && isVerifiedUser()
+        && isValidSharedPlan(incoming(), tokenHash)
+        && existsAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash))
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.tokenHash == tokenHash
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.revoked == false
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.expiresAt == incoming().expiresAt;
+      allow update: if isValidShareTokenHash(tokenHash)
+        && isVerifiedUser()
+        && isSharedPlanRegistryOwner(tokenHash)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'revokedAt', 'expiresAt', 'updatedAt'])
+        && isValidShareLifecycleUpdate(incoming(), existing())
+        && existsAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash))
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.revoked == incoming().revoked
+        && getAfter(/databases/$(database)/documents/sharedPlanRegistry/$(tokenHash)).data.expiresAt == incoming().expiresAt;
+      allow delete: if isValidShareTokenHash(tokenHash)
+        && (isAdmin() || (isVerifiedUser() && isSharedPlanRegistryOwner(tokenHash)));
+    }
+
+    match /sharedPlanRegistry/{tokenHash} {
+      allow get: if isValidShareTokenHash(tokenHash)
+        && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
+      allow create: if isValidShareTokenHash(tokenHash)
+        && isVerifiedUser()
+        && isValidSharedPlanRegistry(incoming(), tokenHash)
+        && existsAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash))
+        && getAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash)).data.tokenHash == tokenHash
+        && getAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash)).data.expiresAt == incoming().expiresAt
+        && getAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash)).data.revoked == false;
+      allow update: if isValidShareTokenHash(tokenHash)
+        && isVerifiedUser()
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().planId == existing().planId
+        && incoming().tokenHash == existing().tokenHash
+        && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'revokedAt', 'expiresAt', 'updatedAt'])
+        && isValidShareLifecycleUpdate(incoming(), existing())
+        && existsAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash))
+        && getAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash)).data.revoked == incoming().revoked
+        && getAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash)).data.expiresAt == incoming().expiresAt;
+      allow delete: if isValidShareTokenHash(tokenHash)
+        && (
+          isAdmin()
+          || (
+            isVerifiedUser()
+            && existing().userId == request.auth.uid
+            && !existsAfter(/databases/$(database)/documents/sharedPlans/$(tokenHash))
+          )
+        );
     }
 
     match /assessments/{assessmentId} {

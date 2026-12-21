@@ -107,7 +107,7 @@ export default function Privacy() {
                   <strong>Deleting a Child Profile:</strong> Using the permanent deletion option in Account Settings removes the child profile, all associated daily sleep logs, and child-linked assessments from Firestore, and removes linked child plans unless you choose to retain unlinked plan copies. Lead submission records collected during guest checkout follow administrative retention limits.
                 </p>
                 <p>
-                  <strong>Shareable Plan Links:</strong> Shareable URLs use unguessable document identifiers without embedding child names or personal contact fields in the URL path or query parameters.
+                  <strong>Shareable Plan Links:</strong> Saved plans are private to the verified signed-in parent account. Optional read-only share links use cryptographically random tokens stored only as SHA-256 hashes, expire automatically (up to 90 days), can be revoked immediately by the owner, and expose only a redacted non-premium summary without child names, contact fields, or internal plan IDs.
                 </p>
               </div>
             </section>
@@ -167,8 +167,8 @@ export default function Privacy() {
                 <ul className="list-disc pl-5 space-y-1 text-neutral-muted">
                   <li>HTTPS/TLS encryption for all data in transit.</li>
                   <li>Server-side Firebase ID token verification for authenticated AI plan context and adaptive sleep check-ins.</li>
-                  <li>Database security rules scoping child profiles, sleep logs, assessments, and saved plan ownership to the verified signed-in parent account.</li>
-                  <li>Shareable plan URLs (`/plan/:id`) rely on unguessable document identifiers; avoid sharing your unique link outside trusted household caregivers.</li>
+                  <li>Database security rules strictly scope private child profiles, sleep logs, assessments, and saved plans to the verified signed-in parent account.</li>
+                  <li>Optional read-only share links store only a SHA-256 token hash, enforce expiration and immediate one-way revocation, place the token in the URL fragment, and omit personal details and premium plan sections.</li>
                 </ul>
               </div>
             </section>

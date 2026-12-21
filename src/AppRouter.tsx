@@ -14,6 +14,8 @@ export default function AppRouter() {
       <Routes>
         <Route path="/" element={<App />} />
         <Route path="/plan/:id" element={<ShareablePlanView />} />
+        <Route path="/share" element={<ShareablePlanView />} />
+        <Route path="/share/:token" element={<ShareablePlanView />} />
         <Route path="/admin" element={<AdminExport />} />
         <Route path="/dashboard" element={<Dashboard />} />
 

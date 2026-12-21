@@ -20,6 +20,8 @@ import {
 import type { User } from 'firebase/auth';
 import { db } from '../firebase';
 import { handleFirestoreError, OperationType } from '../utils/firebaseError';
+import { collectSharePairsForCascadeDelete } from './planSharingService';
+import { planCascadeDeleteBatches } from '../utils/planSharing';
 import {
   LivingProfileContextPayload,
   isValidCalendarDate,
@@ -325,19 +327,32 @@ export async function deleteChildProfileCascade(
       query(collection(db, 'sleepReviews'), where('userId', '==', userId), where('profileId', '==', profileId))
     );
 
-    const docsToDelete = [
-      ...logsSnap.docs.map((d) => d.ref),
-      ...assessmentsSnap.docs.map((d) => d.ref),
-      ...(plansSnap ? plansSnap.docs.map((d) => d.ref) : []),
-      ...recsSnap.docs.map((d) => d.ref),
-      ...reviewsSnap.docs.map((d) => d.ref),
-      doc(db, 'childProfiles', profileId),
-    ];
+    const sharePairs = plansSnap
+      ? await collectSharePairsForCascadeDelete(
+          userId,
+          plansSnap.docs.map((d) => d.id)
+        )
+      : [];
 
-    // Commit in batches of up to 400 operations
-    for (let i = 0; i < docsToDelete.length; i += 400) {
+    const { shareBatches, recordBatches, profileBatch } = planCascadeDeleteBatches({
+      sharePairs,
+      linkedRecordRefs: [
+        ...logsSnap.docs.map((d) => d.ref),
+        ...assessmentsSnap.docs.map((d) => d.ref),
+        ...(plansSnap ? plansSnap.docs.map((d) => d.ref) : []),
+        ...recsSnap.docs.map((d) => d.ref),
+        ...reviewsSnap.docs.map((d) => d.ref),
+      ],
+      profileRef: doc(db, 'childProfiles', profileId),
+    });
+
+    // Stage 1: Delete share pairs FIRST in small batches (<= 5 pairs / 10 docs) so no public
+    // share can outlive a deleted plan and every batch stays below Firestore's 20-lookup rule cap.
+    // Stage 2: Delete linked logs, assessments, plans, recommendations, and reviews.
+    // Stage 3: Delete childProfiles/{profileId} LAST so `isProfileOwner(profileId)` remains valid.
+    for (const ops of [...shareBatches, ...recordBatches, profileBatch]) {
       const batch = writeBatch(db);
-      for (const ref of docsToDelete.slice(i, i + 400)) {
+      for (const ref of ops) {
         batch.delete(ref);
       }
       await batch.commit();

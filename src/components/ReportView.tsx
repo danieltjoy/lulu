@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Clock, AlertCircle, Loader2, Download, LockOpen, MessageCircle, Moon, Printer, Link as LinkIcon, Check, BookmarkPlus, ArrowRight, CheckCircle2, RotateCcw, ArrowLeft } from 'lucide-react';
+import { Clock, AlertCircle, Loader2, Download, LockOpen, MessageCircle, Moon, Printer, Link as LinkIcon, BookmarkPlus, ArrowRight, CheckCircle2, RotateCcw, ArrowLeft } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { loadingMessages } from '../hooks/useReportGeneration';
 import { FormData } from '../hooks/useQuizForm';
@@ -9,13 +9,15 @@ import { parseSleepReport } from '../utils/sleepValidation';
 import { containsUnsafeSleepAdvice } from '../utils/adaptiveSafety';
 import { ChildProfileRecord } from '../utils/sleepProfileAnalytics';
 import { useAuth } from '../hooks/useAuth';
-import { auth } from '../firebase';
+import { auth, db } from '../firebase';
+import { collection, doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
   assignLegacyPlanToChild,
   createChildProfile,
   saveAssessment,
   updateChildProfile,
 } from '../services/sleepProfileService';
+import PlanSharePanel from './PlanSharePanel';
 
 interface ReportViewProps {
   formData: FormData;
@@ -44,17 +46,18 @@ export default function ReportView({
 }: ReportViewProps) {
   const { user, signingIn, authError, loginWithGoogle } = useAuth();
   const [isUnlocked, setIsUnlocked] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [savedPlanId, setSavedPlanId] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savedProfileId, setSavedProfileId] = useState<string | null>(null);
   const [targetProfileChoice, setTargetProfileChoice] = useState<string>('new');
   const [profileSaveError, setProfileSaveError] = useState<string | null>(null);
+  const [showSharePanel, setShowSharePanel] = useState(false);
 
   const activeProfiles = profiles.filter((p) => p.status !== 'archived' && p.id);
   const effectiveLinkedId = savedProfileId || linkedProfileId || null;
-
-  const shareableUrl = planId ? `${window.location.origin}/plan/${planId}` : null;
+  const effectivePlanId = savedPlanId || planId || null;
+  const ownerPlanUrl = effectivePlanId ? `/plan/${effectivePlanId}` : null;
 
   const handleSaveLivingProfile = async (sleepScore: number | null) => {
     setProfileSaveError(null);
@@ -134,6 +137,30 @@ export default function ReportView({
         // Non-blocking if assessment snapshot save fails
       }
 
+      // If a guest generated a plan before signing in, persist it now under their verified account.
+      let resolvedPlanId = effectivePlanId;
+      if (!resolvedPlanId && result && activeUser.emailVerified) {
+        try {
+          const planRef = doc(collection(db, 'plans'));
+          await setDoc(planRef, {
+            userId: activeUser.uid.slice(0, 128),
+            content: result.slice(0, 100000),
+            toddlerName: (formData.toddlerName || 'Toddler').slice(0, 100),
+            profileId: resolvedProfileId.slice(0, 128),
+            mode: 'baseline',
+            planVersion: 1,
+            createdAt: serverTimestamp(),
+          });
+          resolvedPlanId = planRef.id;
+          setSavedPlanId(planRef.id);
+          await updateChildProfile(resolvedProfileId, {
+            latestPlanId: planRef.id,
+          });
+        } catch {
+          // Safe fallback: keep plan visible on-screen for PDF export
+        }
+      }
+
       // Link existing Firestore plan document to child profile if the user owned the plan at creation time
       if (planId && !wasGuestBeforeSave) {
         try {
@@ -149,14 +176,6 @@ export default function ReportView({
       setProfileSaveError('Unable to save Living Sleep Profile right now. Please try again.');
     } finally {
       setSavingProfile(false);
-    }
-  };
-
-  const handleCopyLink = () => {
-    if (shareableUrl) {
-      navigator.clipboard.writeText(shareableUrl);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
     }
   };
 
@@ -331,13 +350,14 @@ export default function ReportView({
                   <Printer className="w-4 h-4" />
                   Print
                 </button>
-                {shareableUrl && (
+                {user && effectivePlanId && (
                   <button
-                    onClick={handleCopyLink}
+                    type="button"
+                    onClick={() => setShowSharePanel((v) => !v)}
                     className="flex items-center gap-1.5 text-sm font-medium bg-navy-deep text-white hover:bg-navy-medium px-3 py-1.5 rounded-md transition-colors"
                   >
-                    {copiedLink ? <Check className="w-4 h-4" /> : <LinkIcon className="w-4 h-4" />}
-                    {copiedLink ? "Copied" : "Share Plan"}
+                    <LinkIcon className="w-4 h-4" />
+                    Share
                   </button>
                 )}
                 <button
@@ -462,14 +482,14 @@ export default function ReportView({
                         </div>
                         
                         <div className="mt-12 flex flex-col sm:flex-row items-center justify-center gap-4 print:hidden">
-                          {shareableUrl && (
-                            <button
-                              onClick={handleCopyLink}
+                          {ownerPlanUrl && (
+                            <Link
+                              to={ownerPlanUrl}
                               className="w-full sm:w-auto bg-navy-deep hover:bg-navy-medium text-white font-medium py-3 px-8 rounded-full shadow-sm transition-transform hover:-translate-y-0.5 flex items-center justify-center gap-2 text-lg"
                             >
-                              {copiedLink ? <Check className="w-5 h-5" /> : <LinkIcon className="w-5 h-5" />}
-                              {copiedLink ? "Link Copied!" : "Copy Shareable Link"}
-                            </button>
+                              <LinkIcon className="w-5 h-5" />
+                              Open Saved Plan
+                            </Link>
                           )}
                           <button
                             onClick={handleDownload}
@@ -486,6 +506,23 @@ export default function ReportView({
                             Print Plan
                           </button>
                         </div>
+
+                        {!loading && showSharePanel && user && effectivePlanId && result && (
+                          <div className="mt-8 print:hidden">
+                            <PlanSharePanel
+                              userId={user.uid}
+                              plan={{
+                                id: effectivePlanId,
+                                content: result,
+                                toddlerName: formData.toddlerName,
+                                profileId: effectiveLinkedId || undefined,
+                                mode: 'baseline',
+                                planVersion: 1,
+                              }}
+                              motherName={formData.motherName}
+                            />
+                          </div>
+                        )}
 
                         {!loading && (
                           <div className="mt-8 p-6 rounded-2xl border border-sage-tint bg-neutral-bg flex flex-col gap-4 print:hidden">
